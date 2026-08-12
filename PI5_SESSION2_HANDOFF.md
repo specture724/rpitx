@@ -1,13 +1,13 @@
 # rpitx Raspberry Pi 5 适配 —— 第二轮 Session 交接文档
 
 > 承接 `PI5_SESSION_SUMMARY.md`（第一轮：VFO + PIO 的 FM/AM/IQ）。
-> 本轮把**全部工具**移植到了 Pi 5，只剩 DVB-S2 一个模式未完成。
-> 本文档记录做法、结论、踩过的坑，以及 DVB-S2 的准确交接点。
+> 本轮把**全部工具**移植到了 Pi 5。DVB-S2 在第三轮收尾完成（见第 7 节）。
+> 本文档记录做法、结论、踩过的坑。
 
 ## 0. 一句话状态
 
-**20 个工具全部构建，19 个可在 Pi 5 上发射；只有 `dvbrf -m dvbs2` 未完成**
-（C 编码器已写但未对齐，**未接入构建**，`dvbrf` 仍链接桩，不影响任何已工作的功能）。
+**20 个工具全部构建，全部可在 Pi 5 上发射。** 两个 DVB 编码器的 32 位汇编都已
+改写成 C，并与原汇编逐字节一致；树里不再有任何 32 位汇编参与构建。
 
 ## 1. 仓库状态（交接时）
 
@@ -38,7 +38,7 @@ librpitx：`5c8e456`（守卫 + pll_video）→ `2797eb7`（burst/slow 后端 + 
 |---|---|---|---|
 | RP1 PIO + 驱动 DMA | FM/AM/IQ 采样流 | ≤25 MHz | 采样精确，DMA 定拍 |
 | `pll_video` + CPU | 其余全部，以及所有 OOK/FSK 突发 | ≤1.6 GHz | CPU 定拍，实测 1.4 ppm/12.6 s |
-| PIO 位串行 + NCO | DVB-S（PSK） | 25 MHz，UHF 靠谐波 | DMA 定拍，载波精确到 0.02 Hz |
+| PIO 位串行 + NCO | DVB-S / DVB-S2（PSK） | 25 MHz，UHF 靠谐波 | DMA 定拍，载波精确到 0.02 Hz |
 
 工厂函数：`NewFmSender` / `NewAmSender` / `NewIqSender` / `NewOokBurst` /
 `NewOokTiming` / `NewFskBurst` / `NewPhaseSender`。非 Pi5 上返回原来的 BCM 类，
@@ -128,9 +128,11 @@ arm-linux-gnueabihf-gcc -O2 -marm -static -o ref harness.c fixed.s
 ```
 
 DVB-S 的 C 重写就是这样验证的：**2000 个包、四种载荷、逐字节完全一致**。
+DVB-S2 同法，脚本已固化为 `src/dvb/dvbs2_oracle_test.sh`。
 
 ### 5.2 算法自检
-`src/dvb/dvbs_enc_test.c`：PRBS 最大长度、RS 校验子为零、解交织可还原载荷。
+- `src/dvb/dvbs_enc_test.c`：PRBS 最大长度、RS 校验子为零、解交织可还原载荷。
+- `src/dvb/dvbs2_enc_test.c`：见 7.5。
 
 ### 5.3 定拍精度
 临时程序构造 `NewFskBurst`/`NewOokBurst`/`NewFmSender`，测总时长对期望的偏差。
@@ -149,65 +151,63 @@ DVB-S 的 C 重写就是这样验证的：**2000 个包、四种载荷、逐字�
 | `freedv` `pifmrds` | ✅ | 高采样率，定拍仍准确 |
 | `sendiq` `spectrumpaint` | ✅ | 极坐标（调频 + 键控包络） |
 | `dvbrf -m dvbs` | ✅ | NCO 相位调制，外码已改 C |
-| `dvbrf -m dvbs2` | ❌ | **见第 7 节** |
+| `dvbrf -m dvbs2` | ✅ | NCO 相位调制，编码器已改 C（见第 7 节） |
 
 与上游的两处行为差异（已写进 README）：
 - **幅度只有 1 bit**：BCM 版逐样本调 pad 驱动强度得到 8 级幅度，RP1 两条路径都
   做不到，所以 AM 是通断包络、SSB 是极坐标调频加键控。
 - 高频段输出在 **GPIO6**，不是 GPIO4。
 
-## 7. DVB-S2 交接点（唯一未完成项）
+## 7. DVB-S2（第三轮完成）
 
-**详细规格见 `src/dvb/DVBS2_PORT_NOTES.md`，不要重新推导。**
+**详细规格与推导见 `src/dvb/DVBS2_PORT_NOTES.md`。**
 
 ### 7.1 范围比想象的小
 汇编自己的头部限定：**仅短帧（16200）、仅 QPSK、仅 FEC 1/4 和 3/4**。
 所以只需要 2 张 LDPC 表，不是标准全集。
 
-### 7.2 已经完成
-- `src/dvb/dvbs2_tables.h`（由 `gen_dvbs2_tables.py` 生成）：crc8、BB 加扰、
-  BCH 余数表、PL 加扰、预计算 PLHEADER IQ **全部从汇编抽取**；LDPC 两张表来自
-  GNU Radio gr-dtv（GPL-3.0，许可兼容），并已交叉验证：汇编
-  `ldpc_parameters_s34` 第一列 `3,3198,478,4207,1481` 正好等于
-  `ldpc_tab_3_4S[0]` 去掉开头的度数 12。
-- `src/dvb/dvbs2_enc.c`：模式适配、BBHEADER+CRC8、BB 加扰、BCH、LDPC 已写。
-- oracle 已跑通（`_dvbs2arm_control` 返回 version=0x130，400 包出 51 帧）。
+### 7.2 结果
+`src/dvb/dvbs2_enc.c` 替换 `dvbs2arm_1v30.s`，**IQ 输出与汇编逐字节一致**：
+2000 包 × {1/4, 3/4} × {0.35, 0.25, 0.20} 六种组合全部相同。
+`dvbs2_stub.c` 已删除，`src/Makefile` 不再按架构分支。
 
-### 7.3 已对上
-- 帧节奏：400 包 → 51 帧，与 oracle 一致
-- **PLHEADER 六个字逐字节相同**
-- BBHEADER 字节 0–6 相同（MATYPE=0xf0/0x00、UPL=1504、DFL=11632、SYNC=0x47）
+### 7.3 收尾时改对的四件事
+1. **PL 加扰 + IQ 拆分**（原来完全没做）。汇编 `symbols_scramble_and_split`
+   的结构必须照抄：15 个输入字节 = 60 个符号 = 两组 30 符号的 I/Q 字，所以
+   累加器要在第 8 个字节处**中途吐出**，并把多出的 2 bit 带进下一个字。
+2. **模式适配的相位**。流是 `[187 字节载荷][该载荷的 CRC8]`，即 CRC 落在
+   下一个包的同步字节位置——原来写成了"前包 CRC 在前"，整条流差 1 字节。
+3. **SYNCD** = `(上一帧的溢出字节数 - 1) mod 188` 再乘 8，且要在保存新的
+   溢出计数**之前**读。
+4. **efficiency** = DFL / 8190 × 1e6（3/4 是 1420268），没有 188/187 修正；
+   输出缓冲区间距是 **2208 字节**不是 546×4。
 
-### 7.4 还差两件事
-1. **PL 加扰完全没实现**。`build_outbuffer()` 目前只做 QPSK 映射和打包，
-   `rot` 变量算出来就 `(void)` 丢掉了。需要读汇编的 `symbols_scramble_and_split`，
-   配合已提取的 `symbols_scramble_table3/4`。**这是最大的一块。**
-2. **对比要挪到稳态帧**。用"每包载荷填同一标记字节"的手法测得 oracle 的第一帧是：
-   ```
-   df[0..49]    未初始化垃圾
-   df[50..186]  包 0 载荷（187 字节里只有 137）
-   df[187]      crc8(包 0 载荷)
-   df[188..374] 包 1 载荷      ← 此后每 188 字节一个包
-   ```
-   稳态结构（`[前包CRC][187字节载荷]`）已确认，但**启动瞬态不可也不应复现**。
-   现在的对比一直在第 1 帧上做，所以"数据场几乎全不同"是相位问题不是算法错。
+### 7.4 上一轮"数据场几乎全不同"的真正原因
+不是相位问题，也不是启动瞬态：**`_dvbs2arm_process_packet` 返回后再读汇编的
+`frame` 全局变量已经晚了**。凑满一帧的那个包总有溢出字节，这些字节在返回前
+就被搬到了下一帧数据场的开头，也就是覆盖在 `frame+10` 上。所以读回来的是
+"当前帧 + 已被下一帧覆盖的前 50 字节"，那 50 字节根本不是未初始化垃圾
+（`frame` 是 `.data` 里的 `.space`，开机就是 0）。
 
-### 7.5 建议的下一步顺序
-1. 实现 PL 加扰，先只对比 `frame` 缓冲区（覆盖加扰/BCH/LDPC 三级）——
-   把 `dvbs2_debug_frame()` 的输出和 oracle 的 `frame` 全局变量对比。
-2. 对比挪到第 5 帧以后（两边都进入稳态），SYNCD 随所选相位自然得出。
-3. 全链对上后，改 `src/Makefile` 的 `DVB_S2_SRC` 用 `dvbs2_enc.c` 替掉
-   `dvbs2_stub.c`，并把 `-m dvbs2` 从 README 的"未移植"行挪走。
-4. 顺手修 `_dvbs2arm_control(4,...)` 的 efficiency：oracle 是 1420268，
-   我算的是 1427863。
+对比只用 IQ 缓冲区就没有这个问题。C 侧的 `dvbs2_debug_frame()` 现在在
+`emit_frame` 里趁帧还完整时做快照，专供自检程序用。
 
-### 7.6 oracle 使用要点（省时间）
+### 7.5 两个验证程序（都在 `src/dvb`）
+```sh
+./dvbs2_oracle_test.sh                      # 与原汇编逐字节对比，需 armhf 交叉编译器
+cc -O2 -o /tmp/t dvbs2_enc_test.c dvbs2_enc.c && /tmp/t   # 按标准写的性质自检
+```
+后者不依赖汇编，检查的是标准本身：CRC8 生成多项式、数据场结构与 SYNCD、
+GF(2^14) 上 a^1..a^24 的 BCH 校验子为零、LDPC 校验方程、PL 加扰序列
+（标准的两个 18 位 LFSR，8100 个码全对）、PLHEADER 里的 SOF、以及把 IQ
+反旋转回 FECFRAME。
+
+### 7.6 oracle 使用要点
 - 汇编前 prepend `.arm` 和 `.syntax divided`（它用 `orr r1,r2,lsr#24` 这种
-  双操作数移位写法，unified 语法直接拒绝）
+  双操作数移位写法，unified 语法直接拒绝）——`dvbs2_oracle_test.sh` 已代劳
 - 想看内部状态就给对应 label 加 `.global`（如 `frame`）
 - **`ldpcs_encode` 不能单独调用**：它通过 `control()` 建立的内部指针工作，
-  传自己的缓冲区进去它什么都不写。要看中间结果就导出 `frame` 全局变量，
-  在 `_dvbs2arm_process_packet` 返回非空后读。
+  传自己的缓冲区进去它什么都不写
 
 ## 8. 常用命令
 

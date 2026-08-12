@@ -64,14 +64,14 @@ policy so GPIO reads stay fast). A reboot after install is recommended.
 
 ## What works on Pi 5
 
-Everything except DVB-S2. The tools do not choose a backend themselves - a
+All of it. The tools do not choose a backend themselves - a
 factory in librpitx picks one from the requested carrier:
 
 | Backend | Used for | Carrier range | Timing |
 |---|---|---|---|
 | RP1 PIO + its DMA | FM/AM/IQ sample streams | up to 25 MHz | sample-exact, DMA paced |
 | `pll_video` + CPU | everything above that, and all OOK/FSK bursts | up to 1.6 GHz | CPU paced, measured 1.4 ppm over a 12.6 s FT8 frame |
-| PIO bit-serial + NCO | DVB-S (PSK) | 25 MHz, UHF on a harmonic | DMA paced, carrier exact to 0.02 Hz |
+| PIO bit-serial + NCO | DVB-S and DVB-S2 (PSK) | 25 MHz, UHF on a harmonic | DMA paced, carrier exact to 0.02 Hz |
 
 | Tool | Status | Notes |
 |---|---|---|
@@ -85,7 +85,7 @@ factory in librpitx picks one from the requested carrier:
 | `freedv`, `pifmrds` | works | high sample rates, still paced correctly |
 | `sendiq`, `spectrumpaint` | works | polar (frequency + keyed envelope) |
 | `dvbrf -m dvbs` | works | QPSK by phase-accumulator synthesis on the PIO |
-| `dvbrf -m dvbs2` | **not ported** | its encoder is 32-bit ARM assembly with no C equivalent |
+| `dvbrf -m dvbs2` | works | QPSK, short frames, FEC 1/4 and 3/4 - what the original encoder supported |
 
 Two things behave differently from the BCM2835 original:
 
@@ -116,9 +116,19 @@ It is limited by DMA throughput, not the PIO: measured 5.89 Mword/s
 the carrier ceiling is 25 MHz. UHF is reached on an odd harmonic, as it is on
 the BCM2835. A 20 second run at 434 MHz / 250 kSym/s showed no underruns.
 
-DVB-S2 is a different matter: its encoder (BCH + LDPC for every code rate) is
-2700 lines of 32-bit ARM assembly with no C equivalent in the tree, so on
-64-bit builds `-m dvbs2` reports that it is unavailable.
+### DVB-S2
+
+`dvbs2arm_1v30.s` (2700 lines: mode adaptation, BCH, LDPC, PL framing) was
+rewritten in C the same way, and is bit-identical to it over 2000 packets for
+both code rates and all three rolloffs. Its scope is the assembly's, which is
+narrower than the standard: QPSK, short frames (16200), FEC 1/4 and 3/4.
+
+The rewrite is checked two ways, both under `src/dvb`: `dvbs2_oracle_test.sh`
+diffs it against the original assembly, which still runs natively because the
+Cortex-A76 executes AArch32 at EL0, and `dvbs2_enc_test.c` checks the output
+against rules taken from the standard - BCH syndromes in GF(2^14), the LDPC
+parity-check equations, the PL scrambling sequence, the SOF. See
+`src/dvb/DVBS2_PORT_NOTES.md`.
 
 Anything still using the BCM2835 DMA path now stops with a clear message
 instead of writing into unrelated RP1 registers.

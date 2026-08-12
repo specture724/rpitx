@@ -52,24 +52,16 @@ PIOFM_INC := $(patsubst %/linux/pio_rp1.h,%,$(firstword $(wildcard /usr/src/linu
 ../freedv : freedv/freedv.cpp 
 	$(CXX) $(CXXFLAGS) -o ../freedv freedv/freedv.cpp  $(LDFLAGS)
 
-# The DVB encoders were written as 32-bit ARM assembly. dvbs_enc.c replaces
-# dvbsenco8.s in portable C (verified bit-identical against it), so DVB-S
-# builds everywhere. DVB-S2 has no C equivalent, so 64-bit builds get a stub
-# that says so; 32-bit builds keep the original assembly.
-DVB_ARCH := $(shell uname -m)
-ifneq (,$(filter armv6l armv7l arm,$(DVB_ARCH)))
-DVB_S2_OBJ := dvb/dvbs2arm_1v30.o
-DVB_S2_SRC := dvb/dvbs2arm_1v30.s
-else
-DVB_S2_OBJ := dvb/dvbs2_stub.o
-DVB_S2_SRC := dvb/dvbs2_stub.c
-endif
-
-../dvbrf : dvb/dvbrf.cpp dvb/dvbs_enc.c dvb/fec100.c $(DVB_S2_SRC)
+# Both DVB encoders were written as 32-bit ARM assembly, which does not build
+# on a 64-bit Pi. dvbs_enc.c replaces dvbsenco8.s and dvbs2_enc.c replaces
+# dvbs2arm_1v30.s, both in portable C and both verified bit-identical against
+# the assembly they replace, so DVB-S and DVB-S2 now build everywhere. The
+# assembly is kept in the tree as the reference the C was derived from.
+../dvbrf : dvb/dvbrf.cpp dvb/dvbs_enc.c dvb/dvbs2_enc.c dvb/fec100.c
 	$(CC) $(CFLAGS) -c -o dvb/dvbs_enc.o dvb/dvbs_enc.c
-	$(CC) $(CFLAGS) -c -o $(DVB_S2_OBJ) $(DVB_S2_SRC)
+	$(CC) $(CFLAGS) -c -o dvb/dvbs2_enc.o dvb/dvbs2_enc.c
 	$(CC) $(CFLAGS) -c -o dvb/fec100.o dvb/fec100.c
-	$(CXX) $(CXXFLAGS) -o ../dvbrf dvb/dvbrf.cpp dvb/dvbs_enc.o dvb/fec100.o $(DVB_S2_OBJ) $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) -o ../dvbrf dvb/dvbrf.cpp dvb/dvbs_enc.o dvb/dvbs2_enc.o dvb/fec100.o $(LDFLAGS)
 
 ../pocsag: pocsag/pocsag.cpp 
 	$(CXX) $(CXXFLAGS) -o ../pocsag pocsag/pocsag.cpp $(LDFLAGS)

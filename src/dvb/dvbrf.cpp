@@ -19,8 +19,9 @@ extern "C" void reed (uchar *input188) ;
 extern "C" uchar*	interleave 	(uchar* packetin) ; 
 
 // DVBS2 ENCODER
-// param1 carries a buffer address, so it must be pointer-sized;
-// on 32-bit builds uintptr_t is uint32_t, so the asm ABI is unchanged.
+// dvbs2_enc.c, which keeps the entry points and the calling convention of the
+// dvbs2arm_1v30.s assembly it replaces. param1 carries a buffer address, so it
+// must be pointer-sized.
 extern "C" uint32_t _dvbs2arm_control (uint32_t command, uintptr_t param1) ;
 extern "C" uchar* _dvbs2arm_process_packet (uchar *packet188) ;
 

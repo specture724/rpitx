@@ -1,9 +1,12 @@
-# Porting DVB-S2 off the ARM32 assembly
+# DVB-S2 off the ARM32 assembly
 
-`dvbs2arm_1v30.s` (G4EWJ, v1.30) is the only remaining 32-bit ARM assembly in
-the tree, so `-m dvbs2` is unavailable on 64-bit builds. This is the working
-specification for replacing it with C, derived from the assembly itself rather
-than guessed from the standard.
+`dvbs2arm_1v30.s` (G4EWJ, v1.30) was the last 32-bit ARM assembly in the tree,
+so `-m dvbs2` did not build on a 64-bit Pi. `dvbs2_enc.c` replaces it and is
+bit-identical to it. The assembly stays in the tree as the reference the C was
+derived from, and as the oracle the tests still run against.
+
+This document is how that was worked out, since the assembly - not the
+standard - is the specification the receiver population expects.
 
 ## Why this is tractable
 
@@ -30,46 +33,64 @@ Bit budget for FEC 3/4 short, confirmed against the running encoder:
 | PLHEADER | 180 | - | prepended as IQ |
 | PLFRAME | 16380 | - | 8190 QPSK symbols |
 
+For FEC 1/4 the same table reads 2992 / 3072 / 3240 bits, with 12960 LDPC
+parity bits.
+
 ## The oracle
 
 The Pi 5's Cortex-A76 runs AArch32 at EL0, so the original assembly can be
-built with `arm-linux-gnueabihf-gcc -marm` and executed natively. That gives a
+built with `arm-linux-gnueabihf-gcc -marm` and executed natively, giving a
 byte-exact reference to diff against - the same technique that verified the
-DVB-S rewrite.
+DVB-S rewrite. `dvbs2_oracle_test.sh` does exactly that: it builds both
+encoders, feeds them the same 2000 packets, and compares the IQ output for
+every FEC and rolloff combination.
 
-Two things are needed to assemble it:
+Two things are needed to assemble it, both done by the script and neither
+changing any instruction:
 
 * prepend `.arm` and `.syntax divided` (it uses the two-operand shift form,
   e.g. `orr r1,r2,lsr#24`, which unified syntax rejects)
 * add `.global` for any internal label you want to inspect
 
-`ldpcs_encode` cannot be driven in isolation: it works through pointers that
-`_dvbs2arm_control` sets up, so passing your own buffer does nothing. Instead
-make the internal `frame` buffer global and read it after
-`_dvbs2arm_process_packet` returns a frame - that exposes the FECFRAME after
-scrambling, BCH and LDPC in one go.
+Compare the **IQ buffers**, not the frame buffer. `ldpcs_encode` cannot be
+driven in isolation either - it works through pointers `_dvbs2arm_control`
+sets up, so passing your own buffer does nothing.
+
+### The frame buffer lies once the call returns
+
+Reading the assembly's `frame` global after `_dvbs2arm_process_packet`
+returns does *not* give you the frame it just returned. The packet that
+completes a frame usually overflows it, and those overflow bytes are copied
+to the start of the next datafield - i.e. over `frame+10` - before the call
+returns. What you read back is the current FECFRAME with its first *n* -
+50, on the first 3/4 frame - datafield bytes already replaced by the next
+frame's. An earlier reading of this as "uninitialised buffer content" was
+wrong; the buffer is `.space` in `.data` and starts as zeros.
+
+`dvbs2_enc.c` therefore takes its `dvbs2_debug_frame()` snapshot inside
+`emit_frame`, while the frame is still intact.
 
 ## Output format
 
 `_dvbs2arm_process_packet` returns 0 until a frame is ready, then a pointer to
-546 words: 273 (I, Q) pairs, each carrying 30 symbols in bits 31..2, MSB first.
-90 PLHEADER symbols + 8100 data symbols = 8190.
+546 words: 273 (I, Q) pairs, each carrying 30 symbols in bits 31..2, MSB
+first. 90 PLHEADER symbols + 8100 data symbols = 8190. The four output buffers
+are **2208 bytes apart**, not 546*4 = 2184.
 
-## Mode adaptation, determined empirically
+## Mode adaptation
 
-Descrambling the captured frame (XOR with `bbframe_scramble_table`) and
-correlating it against known input packets shows the datafield is a continuous
-byte stream where each user packet contributes **188 bytes**:
+Each user packet contributes 188 bytes to a continuous datafield stream:
 
 ```
-[ CRC-8 of the *previous* UP's 187 payload bytes ][ this UP's 187 payload bytes ]
+[ this UP's 187 payload bytes ][ CRC-8 of those 187 bytes ]
 ```
 
-i.e. the sync byte is replaced by the CRC-8 of the preceding packet, computed
-with `crc8_table` over payload bytes 1..187. Verified for seven consecutive
-packets: the byte before each payload matched `crc8(previous payload)` exactly.
-
-`SYNCD` is the bit offset of the first UP boundary within the datafield.
+The sync byte is dropped and the CRC-8 (`crc8_table`, generator
+x^8+x^7+x^6+x^4+x^2+1) lands in the sync-byte slot of the *next* packet, which
+is what the standard asks for. `SYNCD` then points at that CRC byte, the first
+UP boundary in the datafield; the assembly computes it as
+`(previous frame's overflow count - 1) mod 188` bits, read *before* the new
+overflow count is stored.
 
 ## BBHEADER, read back from the oracle
 
@@ -84,6 +105,10 @@ SYNC    = 0x47
 SYNCD   = varies
 CRC-8   = over the first 9 header bytes, same crc8_table
 ```
+
+`_dvbs2arm_control(4,0)` returns DFL bits per PLFRAME symbol scaled by 1e6 -
+11632/8190 = 1420268 for 3/4, 2992/8190 = 365323 for 1/4. There is no 188/187
+correction in it.
 
 ## Tables
 
@@ -103,48 +128,38 @@ is licence-compatible. They were cross-checked: the first column of the
 assembly's `ldpc_parameters_s34` is `3, 3198, 478, 4207, 1481, ...`, which is
 exactly `ldpc_tab_3_4S[0]` after its leading degree count of 12.
 
-## Encoder status (dvbs2_enc.c)
+`dvbs2_enc_test.c` re-derives the borrowed tables from the standard rather
+than trusting them: `symbols_scramble_table3` is checked against the Rn
+sequence of the standard's two 18-bit LFSRs (all 8100 codes), and
+`symbols_scramble_table4` against "rotate the symbol by n*90 degrees" (all 256
+entries).
 
-Written, builds, and **not yet wired into dvbrf** - the stub is still used, so
-nothing is broken. It is not bit-exact yet. Confirmed working so far:
+## Where the C differs from the assembly internally
 
-* frame cadence is right: 51 frames from 400 packets, same as the oracle
-* the PLHEADER words match the oracle exactly
-* BBHEADER bytes 0-6 match (MATYPE, UPL, DFL, SYNC)
+Same output, different route:
 
-Two things are known to be outstanding:
+* **BCH** is the same byte-at-a-time table step, held as one byte plus five
+  32-bit words, including the byte-reversed store.
+* **LDPC** is the standard accumulate - information bit `i` in group
+  `g = i/360` with `m = i%360` XORs into parity positions
+  `(tab[g][j] + m*q) mod (N-K)`, then a running `p[k] ^= p[k-1]` sweep, with
+  `q = (N-K)/360` = 12 for 3/4 short and 36 for 1/4. The assembly instead
+  runs unrolled per-table-entry routines into an intermediate array, reformats
+  it, and does the running XOR through a 512-entry byte table.
+* **PL scramble and IQ split** follow the assembly's structure directly,
+  because the packing is not symmetric: 15 input bytes make 60 symbols and
+  two 30-symbol word pairs, so the accumulator is emitted mid-group with two
+  surplus bits carried into the second word.
 
-1. **The PL scrambler is not implemented.** `build_outbuffer()` currently maps
-   QPSK and packs the words but skips scrambling, so every data symbol is
-   wrong. `symbols_scramble_and_split` in the assembly, plus
-   `symbols_scramble_table3/4`, is the remaining piece.
-2. **Stream phase at startup.** With marker packets (payload = a constant per
-   packet) the oracle's first datafield looks like:
+## Verification
 
-   ```
-   df[0..49]    uninitialised buffer content
-   df[50..186]  packet 0 payload (only 137 of its 187 bytes)
-   df[187]      CRC-8 of packet 0's payload
-   df[188..374] packet 1 payload
-   ... every 188 bytes thereafter
-   ```
+Two independent checks, both in this directory:
 
-   So the steady-state structure is confirmed, but the oracle starts 50 bytes
-   into its buffer and the leading bytes are garbage. That first frame cannot
-   and should not be reproduced byte for byte; the comparison should be made
-   on a later frame once both encoders are in steady state, and SYNCD follows
-   from whatever phase is chosen.
-
-## Remaining work
-
-1. Encoder in C: mode adaptation, BBHEADER + CRC-8, BB scramble, BCH (168-bit
-   remainder via `bch_s168_table`), LDPC (standard accumulate over the tables
-   with the trailing running XOR), QPSK map, PL scramble, I/Q word packing.
-2. Diff against the oracle in two stages - the `frame` buffer after LDPC, then
-   the final IQ words - so a mismatch localises to a stage.
-3. Wire into `dvbrf` in place of `dvbs2_stub.c`.
-
-The LDPC accumulate is the standard one: for information bit `i` in group
-`g = i/360` with `m = i%360`, XOR the bit into parity positions
-`(tab[g][j] + m*q) mod (N-K)` for each address `j`, then run a final
-`p[k] ^= p[k-1]` sweep. `q = (N-K)/360` = 12 for 3/4 short, 36 for 1/4 short.
+* `./dvbs2_oracle_test.sh` - IQ output identical to the assembly's for
+  2000 packets x {1/4, 3/4} x {0.35, 0.25, 0.20}. Needs
+  `gcc-arm-linux-gnueabihf` and an ARM host.
+* `cc -O2 -o dvbs2_enc_test dvbs2_enc_test.c dvbs2_enc.c && ./dvbs2_enc_test` -
+  properties written from the standard: CRC-8 generator, the datafield
+  stream and SYNCD, zero BCH syndrome at a^1..a^24 in GF(2^14), the LDPC
+  parity-check equations, the PL scrambling sequence, the SOF in the
+  PLHEADER, and the IQ words derotating back to the FECFRAME. Portable.
