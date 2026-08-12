@@ -132,7 +132,7 @@ DVB-S2 同法，脚本已固化为 `src/dvb/dvbs2_oracle_test.sh`。
 
 ### 5.2 算法自检
 - `src/dvb/dvbs_enc_test.c`：PRBS 最大长度、RS 校验子为零、解交织可还原载荷。
-- `src/dvb/dvbs2_enc_test.c`：见 7.5。
+- `src/dvb/dvbs2_enc_test.c`：见 7.6。
 
 ### 5.3 定拍精度
 临时程序构造 `NewFskBurst`/`NewOokBurst`/`NewFmSender`，测总时长对期望的偏差。
@@ -192,7 +192,16 @@ DVB-S2 同法，脚本已固化为 `src/dvb/dvbs2_oracle_test.sh`。
 对比只用 IQ 缓冲区就没有这个问题。C 侧的 `dvbs2_debug_frame()` 现在在
 `emit_frame` 里趁帧还完整时做快照，专供自检程序用。
 
-### 7.5 两个验证程序（都在 `src/dvb`）
+### 7.5 dvbrf 的命令行
+`-c` 现在对 DVB-S2 生效（`1/4` / `3/4`），`-r` 选 rolloff（`0.35`/`0.25`/`0.20`）。
+以前这两个参数在 dvbs2 分支被无视，永远发 3/4 + 0.35；不支持的码率现在直接报错
+而不是偷偷换一个发出去。usage 里那两行重复的 `-c`（第二行其实是 `-m`）也修了。
+
+```sh
+sudo ./dvbrf -m dvbs2 -c 3/4 -i stream.ts -f 434e6 -s 250000 -l
+```
+
+### 7.6 三个验证程序（都在 `src/dvb`）
 ```sh
 ./dvbs2_oracle_test.sh                      # 与原汇编逐字节对比，需 armhf 交叉编译器
 cc -O2 -o /tmp/t dvbs2_enc_test.c dvbs2_enc.c && /tmp/t   # 按标准写的性质自检
@@ -202,7 +211,11 @@ GF(2^14) 上 a^1..a^24 的 BCH 校验子为零、LDPC 校验方程、PL 加扰�
 （标准的两个 18 位 LFSR，8100 个码全对）、PLHEADER 里的 SOF、以及把 IQ
 反旋转回 FECFRAME。
 
-### 7.6 oracle 使用要点
+最后一项是**环回**：按 dvbrf 的做法把 IQ 字映射成载波相位，再按接收机的做法
+解回去（去 PLHEADER、PL 解扰、BB 解扰、按 SYNCD 找包边界），比对进去和出来的
+TS。400 包 → 51 帧 → 343 个完整 UP 全部原样还原。**仍未上天线实测。**
+
+### 7.7 oracle 使用要点
 - 汇编前 prepend `.arm` 和 `.syntax divided`（它用 `orr r1,r2,lsr#24` 这种
   双操作数移位写法，unified 语法直接拒绝）——`dvbs2_oracle_test.sh` 已代劳
 - 想看内部状态就给对应 label 加 `.global`（如 `frame`）

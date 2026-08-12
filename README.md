@@ -123,12 +123,24 @@ rewritten in C the same way, and is bit-identical to it over 2000 packets for
 both code rates and all three rolloffs. Its scope is the assembly's, which is
 narrower than the standard: QPSK, short frames (16200), FEC 1/4 and 3/4.
 
+```sh
+sudo ./dvbrf -m dvbs2 -c 3/4 -i stream.ts -f 434e6 -s 250000 -l
+```
+
+`-c` takes `1/4` or `3/4` and `-r` takes `0.35`, `0.25` or `0.20`; both used to
+be ignored for DVB-S2, which always transmitted 3/4 at 0.35 whatever was asked
+for. An unsupported code rate is now an error rather than a silent
+substitution.
+
 The rewrite is checked two ways, both under `src/dvb`: `dvbs2_oracle_test.sh`
 diffs it against the original assembly, which still runs natively because the
 Cortex-A76 executes AArch32 at EL0, and `dvbs2_enc_test.c` checks the output
 against rules taken from the standard - BCH syndromes in GF(2^14), the LDPC
-parity-check equations, the PL scrambling sequence, the SOF. See
-`src/dvb/DVBS2_PORT_NOTES.md`.
+parity-check equations, the PL scrambling sequence, the SOF - and finally
+takes the phases `dvbrf` would transmit and decodes them back into the
+transport stream. See `src/dvb/DVBS2_PORT_NOTES.md`.
+
+It has not been transmitted on air.
 
 Anything still using the BCM2835 DMA path now stops with a clear message
 instead of writing into unrelated RP1 registers.

@@ -15,6 +15,10 @@
  *    two 18-bit LFSRs, and pl_scramble4 must be a rotation by n*90 degrees.
  *  - PLHEADER: its first 26 symbols must be the SOF, pi/2-BPSK mapped.
  *  - output: derotating the IQ words must give the FECFRAME back.
+ *  - loopback: mapping the IQ words to phases the way dvbrf does, then
+ *    decoding those phases the way a receiver would - PLHEADER off, PL
+ *    descramble, BB descramble, follow SYNCD - must give the transport
+ *    stream back, packet for packet.
  *
  * Build: cc -O2 -o dvbs2_enc_test dvbs2_enc_test.c dvbs2_enc.c
  */
@@ -260,6 +264,41 @@ static int iq_matches_frame(const uint32_t *out, const uchar *frame)
 	return memcmp(out, pl_header_s34_iq, 6 * 4) == 0;
 }
 
+/* ---------------- receiver-side loopback ----------------
+ * dvbrf turns each (I,Q) pair into one of 4 carrier phases with this table,
+ * so start from the phases rather than the words: everything the transmitter
+ * does after the encoder is then included in the check. */
+static const int MapDVBS[4] = { 0, 3, 1, 2 };   /* 0, -pi/2, pi/2, pi */
+
+static void frame_to_phases(const uint32_t *out, int *phase)
+{
+	int i, j, n = 0;
+
+	for (i = 0; i < 546 / 2; i++)
+		for (j = 31; j > 1; j--)
+			phase[n++] = MapDVBS[(((out[2 * i] >> j) & 1) << 1) |
+					     ((out[2 * i + 1] >> j) & 1)];
+}
+
+/* Phases back to the 2025 FECFRAME bytes: drop the PLHEADER, undo the map,
+ * undo the PL scrambling. */
+static void phases_to_frame(const int *phase, uchar *frame)
+{
+	int n, k;
+
+	memset(frame, 0, FRAME_BYTES);
+	for (n = 0; n < NSYM; n++) {
+		int dibit = -1, code, sym;
+
+		for (k = 0; k < 4; k++)
+			if (MapDVBS[k] == phase[90 + n])
+				dibit = k;
+		code = (pl_scramble3[n >> 2] >> (6 - 2 * (n & 3))) & 3;
+		sym = rotate[(4 - code) & 3][dibit];    /* rotate back */
+		frame[n >> 2] |= (uchar)(sym << (6 - 2 * (n & 3)));
+	}
+}
+
 /* ---------------- the encoder, driven end to end ---------------- */
 
 static uchar stream[NPKT * UP_BYTES];           /* datafield bytes expected */
@@ -279,11 +318,13 @@ static void make_packet(uchar *p, int n)
 int main(void)
 {
 	static uint32_t iqbuf[4 * 2208 / 4];
+	static int phase[90 + NSYM];
+	static uchar rx[FRAME_BYTES], rxbb[DFBYTES + 10];
 	uchar bb[DFBYTES + 10];
 	uchar pkt[UP_BYTES];
-	int n, nframes = 0;
+	int n, nframes = 0, nrecovered = 0, nexpected = 0;
 	int hdr_bad = 0, df_bad = 0, syncd_bad = 0, bch_bad = 0;
-	int ldpc_bad = 0, iq_bad = 0;
+	int ldpc_bad = 0, iq_bad = 0, rx_bad = 0;
 
 	printf("DVB-S2 encoder checks\n");
 	gfinit();
@@ -333,6 +374,7 @@ int main(void)
 				break;
 		if (syncd != want_syncd)
 			syncd_bad++;
+		nexpected += (DFBYTES - want_syncd) / UP_BYTES;
 
 		if (!bch_syndromes_zero(frame))
 			bch_bad++;
@@ -340,6 +382,33 @@ int main(void)
 			ldpc_bad++;
 		if (!iq_matches_frame(out, frame))
 			iq_bad++;
+
+		/* Receive it back: phases as dvbrf would send them, then the
+		 * decoding a receiver does to find the transport stream. */
+		frame_to_phases(out, phase);
+		phases_to_frame(phase, rx);
+		if (memcmp(rx, frame, FRAME_BYTES)) {
+			rx_bad++;
+			continue;
+		}
+		for (i = 0; i < DFBYTES + 10; i++)
+			rxbb[i] = rx[i] ^ (uchar)(bbframe_scramble_words[i / 4] >>
+						  (8 * (i % 4)));
+		if (rxbb[9] != crc8_bitwise(rxbb, 9)) {
+			rx_bad++;
+			continue;
+		}
+		syncd = (rxbb[7] << 8 | rxbb[8]) / 8;
+		for (i = syncd; i + UP_BYTES <= DFBYTES; i += UP_BYTES) {
+			/* [CRC-8 of the previous UP][187 bytes of this one] */
+			size_t k = ((size_t)f * DFBYTES + i + 1) / UP_BYTES;
+
+			if (memcmp(rxbb + 10 + i, stream + k * UP_BYTES - 1,
+				   UP_BYTES))
+				rx_bad++;
+			else
+				nrecovered++;
+		}
 	}
 
 	ok("frame cadence: one per 1454 datafield bytes",
@@ -350,7 +419,10 @@ int main(void)
 	ok("BCHFRAME has zero syndrome at a^1..a^24", nframes && !bch_bad);
 	ok("LDPC parity satisfies the check equations", nframes && !ldpc_bad);
 	ok("IQ words derotate back to the FECFRAME", nframes && !iq_bad);
+	ok("transmitted phases decode back to the transport stream",
+	   nframes && nrecovered == nexpected && !rx_bad);
 
-	printf("%d frames from %d packets, %d failures\n", nframes, NPKT, fails);
+	printf("%d frames from %d packets, %d of %d whole UPs recovered, "
+	       "%d failures\n", nframes, NPKT, nrecovered, nexpected, fails);
 	return fails != 0;
 }

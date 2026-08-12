@@ -162,4 +162,17 @@ Two independent checks, both in this directory:
   properties written from the standard: CRC-8 generator, the datafield
   stream and SYNCD, zero BCH syndrome at a^1..a^24 in GF(2^14), the LDPC
   parity-check equations, the PL scrambling sequence, the SOF in the
-  PLHEADER, and the IQ words derotating back to the FECFRAME. Portable.
+  PLHEADER, and the IQ words derotating back to the FECFRAME. The last check
+  is a loopback: it maps the words to carrier phases the way `dvbrf` does,
+  then decodes those phases the way a receiver would - PLHEADER off, PL
+  descramble, BB descramble, follow SYNCD - and compares the transport stream
+  that comes out with the one that went in. Portable, no assembly needed.
+
+Nothing has been transmitted on air.
+
+## dvbrf options
+
+`-c` selects the code rate (`1/4` or `3/4`) and `-r` the rolloff (`0.35`,
+`0.25`, `0.20`). Both were previously parsed and then ignored on the DVB-S2
+path, which hardcoded 3/4 and 0.35; an unsupported rate now stops with a
+message instead of transmitting something the user did not ask for.

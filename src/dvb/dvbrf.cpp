@@ -41,13 +41,16 @@ fprintf(stderr,\
 "\ndvbrf -%s\n\
 Usage:\ndvbrf [-i File Input][-s Samplerate][-l] [-f Frequency] [-h Harmonic number] \n\
 -i            path to Transport Stream File Input \n\
--s            SampleRate 10000-1000000 \n\
--c            Fec : {1/2,3/4,5/6,7/8} \n\
--c            Mode : {dvbs,dvbs2} \n\
+-s            SampleRate 10000-1000000 (symbols/s) \n\
+-m            Mode : {dvbs,dvbs2}, default dvbs \n\
+-c            Fec : dvbs {1/2,2/3,3/4,5/6,7/8,carrier}, dvbs2 {1/4,3/4} \n\
+-r            dvbs2 rolloff : {0.35,0.25,0.20}, default 0.35 \n\
 -f float      central frequency Hz(50 kHz to 1500 MHz),\n\
 -l            loop mode for file input\n\
 -n            Use harmonic number n\n\
 -?            help (this help).\n\
+\n\
+dvbs2 is QPSK short frames only, which is what its encoder supports.\n\
 \n",\
 PROGRAM_VERSION);
 
@@ -79,12 +82,15 @@ int main(int argc, char* argv[])
 	int InputType=typeiq_i16;
 	int Decimation=1;
 	int FEC=-1;
+	const char *FecArg=NULL;
+	int FecS2=0x34;                 // 0x14 or 0x34, the two the encoder has
+	int RollOffS2=0x35;             // 0x35, 0x25 or 0x20
 	enum {DVBS,DVBS2};
 	int DVB_Mode=DVBS;//
 	int nbphase=4;
 	while(1)
 	{
-		a = getopt(argc, argv, "i:f:s:n:lt:c:m:");
+		a = getopt(argc, argv, "i:f:s:n:lt:c:m:r:");
 	
 		if(a == -1) 
 		{
@@ -113,13 +119,20 @@ int main(int argc, char* argv[])
 			};	
 			break;
 		case 'c': // FEC
+			FecArg=optarg;
 			if(strcmp("1/2",optarg)==0) FEC=1;
-			if(strcmp("2/3",optarg)==0) FEC=2;	
+			if(strcmp("2/3",optarg)==0) FEC=2;
 			if(strcmp("3/4",optarg)==0) FEC=3;
 			if(strcmp("5/6",optarg)==0) FEC=5;
 			if(strcmp("7/8",optarg)==0) FEC=7;
 			if(strcmp("carrier",optarg)==0) {fprintf(stderr,"Carrier mode\n");FEC=0;}//CARRIER MODE
-			
+
+			break;
+		case 'r': // DVB-S2 rolloff
+			if(strcmp("0.35",optarg)==0) RollOffS2=0x35;
+			else if(strcmp("0.25",optarg)==0) RollOffS2=0x25;
+			else if(strcmp("0.20",optarg)==0||strcmp("0.2",optarg)==0) RollOffS2=0x20;
+			else {fprintf(stderr,"dvbrf: -r must be 0.35, 0.25 or 0.20\n");exit(1);}
 			break;
 		case 'm': // Mode
 			if(strcmp("dvbs",optarg)==0) DVB_Mode=DVBS;
@@ -154,7 +167,26 @@ int main(int argc, char* argv[])
 	}/* end while getopt() */
 
 	if(FileName==NULL) {fprintf(stderr,"Need an input\n");exit(1);}
-	if(FEC<0)  {fprintf(stderr,"Need a FEC\n");exit(1);}
+	// The two modes accept different code rates, so -c is checked against the
+	// mode rather than against DVB-S alone.
+	if(DVB_Mode==DVBS2)
+	{
+		if(FecArg!=NULL&&strcmp("1/4",FecArg)==0) FecS2=0x14;
+		else if(FecArg!=NULL&&strcmp("3/4",FecArg)==0) FecS2=0x34;
+		else
+		{
+			fprintf(stderr,"dvbrf: -m dvbs2 needs -c 1/4 or -c 3/4 "
+				"(the encoder is QPSK short frames only)%s%s\n",
+				FecArg?", not ":"",FecArg?FecArg:"");
+			exit(1);
+		}
+	}
+	else if(FEC<0)
+	{
+		fprintf(stderr,"dvbrf: -m dvbs needs -c 1/2, 2/3, 3/4, 5/6, 7/8 "
+			"or carrier%s%s\n",FecArg?", not ":"",FecArg?FecArg:"");
+		exit(1);
+	}
 	 for (int i = 0; i < 0xb; i++) {
         struct sigaction sa;
 
@@ -279,22 +311,30 @@ int main(int argc, char* argv[])
 	{
 		int FifoSize=546*30*4;
 		int NumberofPhase=4;
-		phasebasesender *dvbs2modul = NewPhaseSender(SetFrequency/Harmonic,SampleRate,NumberofPhase,14,FifoSize);
-		padgpio pad;
-		pad.setlevel(7);
 
-		 uint32_t BuffAligned[8832];
+		// Set the encoder up before the transmitter, so a parameter it will
+		// not accept stops us while the carrier is still off.
+		static uint32_t BuffAligned[4*2208/4];   // 4 output buffers, 2208 bytes apart
 		 uchar	*IqBuffer=(uchar *)BuffAligned ;
 		unsigned char TsBuffer[188];
 		uint32_t Result=-1;
 		Result=_dvbs2arm_control (1,(uintptr_t)IqBuffer) ;     // set DVB-S2 mode by passing buffer address
-		
-  		Result=_dvbs2arm_control (2,0x34) ;        // set FEC 3/4
-		
-	    Result=_dvbs2arm_control (3,0x35) ;        // set rolloff 0.35
-		
+		if(Result==0) {fprintf(stderr,"dvbrf: DVB-S2 encoder rejected the output buffer\n");exit(1);}
+
+  		Result=_dvbs2arm_control (2,FecS2) ;       // set FEC
+		if(Result==0) {fprintf(stderr,"dvbrf: DVB-S2 encoder rejected FEC %s\n",FecArg);exit(1);}
+
+	    Result=_dvbs2arm_control (3,RollOffS2) ;   // set rolloff
+		if(Result==0) {fprintf(stderr,"dvbrf: DVB-S2 encoder rejected the rolloff\n");exit(1);}
+
 		Result=_dvbs2arm_control (4,0) ;        // Get Efficiency
+		printf("DVB-S2 QPSK %s short frames, rolloff 0.%02x\n",FecArg,RollOffS2);
 		printf("Net Bitrate should be %f\n",Result*1e-6*SampleRate);
+
+		phasebasesender *dvbs2modul = NewPhaseSender(SetFrequency/Harmonic,SampleRate,NumberofPhase,14,FifoSize);
+		padgpio pad;
+		pad.setlevel(7);
+
 		int PhaseBuffer[546*30]; //4 dibit by byte
 		unsigned char *IQTempFrame=NULL;
 		int MapDVBS[4]={0,3,1,2};//0,-pi/2,pi/2,pi
@@ -303,8 +343,12 @@ int main(int argc, char* argv[])
 			
 						
 						int nbread=fread(TsBuffer,sizeof(uchar),188,tsfile);
-						if(nbread>0)
+						if(nbread==188)
 						{
+							// The encoder drops byte 0 and assumes it was the
+							// sync byte, so a misaligned file is silently
+							// mangled rather than rejected.
+							if(TsBuffer[0]!=0x47) fprintf(stderr,"SYNC ERROR \n");
 							IQTempFrame =_dvbs2arm_process_packet (TsBuffer);
 							
 							if(IQTempFrame!=NULL)
