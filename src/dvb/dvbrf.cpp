@@ -43,14 +43,15 @@ Usage:\ndvbrf [-i File Input][-s Samplerate][-l] [-f Frequency] [-h Harmonic num
 -i            path to Transport Stream File Input \n\
 -s            SampleRate 10000-1000000 (symbols/s) \n\
 -m            Mode : {dvbs,dvbs2}, default dvbs \n\
--c            Fec : dvbs {1/2,2/3,3/4,5/6,7/8,carrier}, dvbs2 {1/4,3/4} \n\
+-c            Fec : dvbs {1/2,2/3,3/4,5/6,7/8,carrier} \n\
+-c            dvbs2 {1/4,1/3,2/5,1/2,3/5,2/3,3/4,4/5,5/6,8/9} \n\
 -r            dvbs2 rolloff : {0.35,0.25,0.20}, default 0.35 \n\
 -f float      central frequency Hz(50 kHz to 1500 MHz),\n\
 -l            loop mode for file input\n\
 -n            Use harmonic number n\n\
 -?            help (this help).\n\
 \n\
-dvbs2 is QPSK short frames only, which is what its encoder supports.\n\
+dvbs2 is QPSK short frames, the ten code rates the standard defines for them.\n\
 \n",\
 PROGRAM_VERSION);
 
@@ -83,7 +84,7 @@ int main(int argc, char* argv[])
 	int Decimation=1;
 	int FEC=-1;
 	const char *FecArg=NULL;
-	int FecS2=0x34;                 // 0x14 or 0x34, the two the encoder has
+	int FecS2=0x34;                 // 0x34 = 3/4, as the encoder numbers them
 	int RollOffS2=0x35;             // 0x35, 0x25 or 0x20
 	enum {DVBS,DVBS2};
 	int DVB_Mode=DVBS;//
@@ -171,13 +172,20 @@ int main(int argc, char* argv[])
 	// mode rather than against DVB-S alone.
 	if(DVB_Mode==DVBS2)
 	{
-		if(FecArg!=NULL&&strcmp("1/4",FecArg)==0) FecS2=0x14;
-		else if(FecArg!=NULL&&strcmp("3/4",FecArg)==0) FecS2=0x34;
-		else
+		// The ten code rates DVB-S2 defines for short frames, in MODCOD
+		// order. The encoder takes them as 0x34 for 3/4 and so on.
+		static const struct { const char *name; int fec; } S2Fecs[]={
+			{"1/4",0x14},{"1/3",0x13},{"2/5",0x25},{"1/2",0x12},{"3/5",0x35},
+			{"2/3",0x23},{"3/4",0x34},{"4/5",0x45},{"5/6",0x56},{"8/9",0x89}};
+		FecS2=0;
+		for(unsigned i=0;FecArg!=NULL&&i<sizeof(S2Fecs)/sizeof(S2Fecs[0]);i++)
+			if(strcmp(S2Fecs[i].name,FecArg)==0) FecS2=S2Fecs[i].fec;
+		if(FecS2==0)
 		{
-			fprintf(stderr,"dvbrf: -m dvbs2 needs -c 1/4 or -c 3/4 "
-				"(the encoder is QPSK short frames only)%s%s\n",
-				FecArg?", not ":"",FecArg?FecArg:"");
+			fprintf(stderr,"dvbrf: -m dvbs2 needs -c one of");
+			for(unsigned i=0;i<sizeof(S2Fecs)/sizeof(S2Fecs[0]);i++)
+				fprintf(stderr," %s",S2Fecs[i].name);
+			fprintf(stderr,"%s%s\n",FecArg?", not ":"",FecArg?FecArg:"");
 			exit(1);
 		}
 	}

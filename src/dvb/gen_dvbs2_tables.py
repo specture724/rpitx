@@ -12,6 +12,8 @@ Usage: gen_dvbs2_tables.py dvbs2arm_1v30.s dvb_ldpc_bb_impl.cc > dvbs2_tables.h
 """
 import re, sys
 
+LDPC_COLS = 14          # widest gr-dtv short-frame row, degree count included
+
 def asm_table(src, label, kind):
     out, started = [], False
     for ln in src.split('\n'):
@@ -35,10 +37,13 @@ def asm_table(src, label, kind):
         sys.exit("table %s not found" % label)
     return out
 
-def ldpc_table(src, name, rows):
-    m = re.search(r'ldpc_tab_' + name + r'\[%d\]\[13\]\s*=\s*\{' % rows, src)
+def ldpc_table(src, name):
+    """Pull one gr-dtv LDPC address table. Their widths differ per rate, so
+    the rows come back ragged and are padded by the caller."""
+    m = re.search(r'ldpc_tab_' + name + r'\[(\d+)\]\[(\d+)\]\s*=\s*\{', src)
     if not m:
         sys.exit("ldpc table %s not found" % name)
+    rows = int(m.group(1))
     i, depth, buf = m.end(), 1, ''
     while depth:
         c = src[i]
@@ -47,7 +52,10 @@ def ldpc_table(src, name, rows):
         if depth: buf += c
         i += 1
     groups = re.findall(r'\{([^{}]*)\}', buf)
-    return [[int(x) for x in re.findall(r'-?\d+', g)] for g in groups]
+    t = [[int(x) for x in re.findall(r'-?\d+', g)] for g in groups]
+    if len(t) != rows:
+        sys.exit("ldpc table %s: got %d rows, expected %d" % (name, len(t), rows))
+    return t
 
 def emit(kind, name, vals, per):
     print("static const %s %s[%d] = {" % (kind, name, len(vals)))
@@ -70,12 +78,50 @@ def main():
     emit("uint8_t", "pl_scramble4", asm_table(asm, 'symbols_scramble_table4', 'byte'), 16)
     emit("uint32_t", "pl_header_s34_iq", asm_table(asm, 'PL_HEADER_S34_IQ', 'word'), 6)
     emit("uint32_t", "pl_header_s14_iq", asm_table(asm, 'PL_HEADER_S14_IQ', 'word'), 6)
-    for name, rows in (("1_4S", 9), ("3_4S", 33)):
-        t = ldpc_table(gr, name, rows)
-        print("static const uint16_t ldpc_tab_%s[%d][13] = {" % (name, rows))
+
+    # The ten short-frame code rates, in MODCOD order (EN 302 307-1 table 12,
+    # QPSK). fec is the code _dvbs2arm_control(2,...) takes, kept in the
+    # assembly's style: 0x34 is 3/4. Everything else is derived from the
+    # table itself: rows*360 information bits, and q from what is left of the
+    # 16200 bit frame.
+    rates = [("1_4S", 0x14), ("1_3S", 0x13), ("2_5S", 0x25),
+             ("1_2S", 0x12), ("3_5S_DVBS2", 0x35), ("2_3S", 0x23),
+             ("3_4S", 0x34), ("4_5S", 0x45), ("5_6S", 0x56), ("8_9S", 0x89)]
+    meta = []
+    for modcod, (name, fec) in enumerate(rates, 1):
+        t = ldpc_table(gr, name)
+        kldpc = len(t) * 360
+        if (16200 - kldpc) % 360:
+            sys.exit("%s: %d information bits is not a whole number of groups"
+                     % (name, kldpc))
+        print("static const uint16_t ldpc_tab_%s[%d][%d] = {"
+              % (name, len(t), LDPC_COLS))
         for r in t:
+            # gr-dtv already zero-pads every row out to its table's width;
+            # widths differ per rate, so pad again to a common one.
+            if len(r) > LDPC_COLS or r[0] + 1 > len(r) or any(r[r[0] + 1:]):
+                sys.exit("%s: unexpected row %s" % (name, r))
+            r = r + [0] * (LDPC_COLS - len(r))
             print("\t{ " + ", ".join(str(v) for v in r) + " },")
         print("};\n")
+        meta.append((fec, modcod, kldpc, (16200 - kldpc) // 360, name))
+
+    print("""/* One short-frame code rate. row[0] of a tab row is how many addresses
+ * follow it; a row covers 360 information bits. */
+struct dvbs2_short_rate {
+\tuint16_t fec;
+\tuint16_t modcod;
+\tuint16_t kldpc;
+\tuint16_t q;
+\tconst uint16_t (*tab)[%d];
+};
+
+static const struct dvbs2_short_rate dvbs2_short_rates[%d] = {""" %
+          (LDPC_COLS, len(meta)))
+    for fec, modcod, kldpc, q, name in meta:
+        print("\t{ 0x%02x, %2d, %5d, %2d, ldpc_tab_%s }," %
+              (fec, modcod, kldpc, q, name))
+    print("};\n")
     print("#endif")
 
 main()

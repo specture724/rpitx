@@ -85,7 +85,7 @@ factory in librpitx picks one from the requested carrier:
 | `freedv`, `pifmrds` | works | high sample rates, still paced correctly |
 | `sendiq`, `spectrumpaint` | works | polar (frequency + keyed envelope) |
 | `dvbrf -m dvbs` | works | QPSK by phase-accumulator synthesis on the PIO |
-| `dvbrf -m dvbs2` | works | QPSK, short frames, FEC 1/4 and 3/4 - what the original encoder supported |
+| `dvbrf -m dvbs2` | works | QPSK short frames, all ten code rates |
 
 Two things behave differently from the BCM2835 original:
 
@@ -120,25 +120,33 @@ the BCM2835. A 20 second run at 434 MHz / 250 kSym/s showed no underruns.
 
 `dvbs2arm_1v30.s` (2700 lines: mode adaptation, BCH, LDPC, PL framing) was
 rewritten in C the same way, and is bit-identical to it over 2000 packets for
-both code rates and all three rolloffs. Its scope is the assembly's, which is
-narrower than the standard: QPSK, short frames (16200), FEC 1/4 and 3/4.
+both code rates it supported and all three rolloffs.
+
+The C then goes past it. The assembly had QPSK short frames at FEC 1/4 and 3/4
+only; the rewrite covers all ten code rates the standard defines for short
+frames - 1/4, 1/3, 2/5, 1/2, 3/5, 2/3, 3/4, 4/5, 5/6, 8/9. That is cheap
+because the BCH is t=12 at every one of them and the frame is always 16200
+bits, so only the LDPC table and the PLHEADER change with the rate. The eight
+new rates have no assembly to be compared against, so they rest on the
+standard-derived checks below; the PLHEADER note in the port notes says which
+part of that is extrapolated rather than confirmed.
 
 ```sh
 sudo ./dvbrf -m dvbs2 -c 3/4 -i stream.ts -f 434e6 -s 250000 -l
 ```
 
-`-c` takes `1/4` or `3/4` and `-r` takes `0.35`, `0.25` or `0.20`; both used to
-be ignored for DVB-S2, which always transmitted 3/4 at 0.35 whatever was asked
-for. An unsupported code rate is now an error rather than a silent
-substitution.
+`-r` takes `0.35`, `0.25` or `0.20`; it and `-c` used to be ignored for
+DVB-S2, which always transmitted 3/4 at 0.35 whatever was asked for. An
+unsupported code rate is now an error rather than a silent substitution.
 
 The rewrite is checked two ways, both under `src/dvb`: `dvbs2_oracle_test.sh`
 diffs it against the original assembly, which still runs natively because the
 Cortex-A76 executes AArch32 at EL0, and `dvbs2_enc_test.c` checks the output
 against rules taken from the standard - BCH syndromes in GF(2^14), the LDPC
-parity-check equations, the PL scrambling sequence, the SOF - and finally
-takes the phases `dvbrf` would transmit and decodes them back into the
-transport stream. See `src/dvb/DVBS2_PORT_NOTES.md`.
+parity-check equations, both scrambling sequences, the PLHEADER decoded back
+into a MODCOD - and finally takes the phases `dvbrf` would transmit and
+decodes them back into the transport stream, at every code rate. See
+`src/dvb/DVBS2_PORT_NOTES.md`.
 
 It has not been transmitted on air.
 

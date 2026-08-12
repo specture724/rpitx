@@ -4,8 +4,10 @@
  * Replaces dvbs2arm_1v30.s (G4EWJ), which is 32-bit ARM assembly and so does
  * not build on a 64-bit Pi. Same external API, so dvbrf is unchanged.
  *
- * Scope matches the assembly's, which is far narrower than "DVB-S2":
- * short frames (N_ldpc = 16200), QPSK, and FEC 1/4 or 3/4 only.
+ * QPSK short frames (N_ldpc = 16200) at all ten code rates the standard
+ * defines for them. The assembly had only 1/4 and 3/4; those two are still
+ * bit-identical to it, and the other eight are built the same way from the
+ * standard - see DVBS2_PORT_NOTES.md for what that leans on.
  *
  * The tables come from dvbs2_tables.h - see gen_dvbs2_tables.py and
  * DVBS2_PORT_NOTES.md for where each one comes from and how the behaviour
@@ -31,20 +33,17 @@ typedef unsigned char uchar;
 #define NOUTBUF         4
 #define FRAME_BYTES     (NLDPC / 8)                     /* 2025 */
 
-/* Per-rate geometry, short frames. */
-struct rate_cfg {
-	int fec;                /* 0x14 or 0x34 */
-	int kldpc;              /* BCHFRAME bits, = K_ldpc */
-	int bbframe_bits;       /* kldpc - 168 */
-	int dfl;                /* bbframe_bits - 80 */
-	const uint16_t (*tab)[13];
-};
+/* Short-frame geometry. Everything follows from K_ldpc: the BCH is t=12 at
+ * every short-frame rate, so it always costs 168 bits, and the BBHEADER 80.
+ * dvbs2_short_rates[] and the LDPC tables come from dvbs2_tables.h. */
+#define BCH_PARITY      168
+#define BBHEADER_BITS   80
+#define KBCH(c)         ((c)->kldpc - BCH_PARITY)       /* BBFRAME bits */
+#define DFL(c)          (KBCH(c) - BBHEADER_BITS)       /* DATAFIELD bits */
 
-static const struct rate_cfg cfg_1_4 = { 0x14, 3240, 3072, 2992, ldpc_tab_1_4S };
-static const struct rate_cfg cfg_3_4 = { 0x34, 11880, 11712, 11632, ldpc_tab_3_4S };
-
-static const struct rate_cfg *cfg = &cfg_3_4;
+static const struct dvbs2_short_rate *cfg = &dvbs2_short_rates[6];      /* 3/4 */
 static int rolloff_code;                /* 0 = 0.35, 1 = 0.25, 2 = 0.20 */
+static uint32_t plheader[6];            /* rebuilt when the rate changes */
 static uchar *outbuf_base;
 static int outbuf_number;
 
@@ -153,7 +152,7 @@ static void setbit(uchar *b, int i, int v)
 static void ldpc_encode(uchar *bchframe)
 {
 	int npar = NLDPC - cfg->kldpc;
-	int q = npar / 360;
+	int q = cfg->q;
 	int i, j, k;
 
 	memset(parity, 0, (size_t)npar);
@@ -181,6 +180,60 @@ static void ldpc_encode(uchar *bchframe)
 		setbit(bchframe, cfg->kldpc + k, parity[k]);
 }
 
+/* ---------------- PLHEADER ----------------
+ * 26 SOF symbols then a 64 symbol PLS code, all pi/2-BPSK. The PLS code is
+ * the standard's (64,7): the high 6 bits of MODCOD/TYPE pick rows out of a
+ * Reed-Muller basis, each of the 32 bits that gives is sent twice - second of
+ * the pair inverted if the low bit is set - and the 64 bits are then XORed
+ * with a fixed scrambling sequence.
+ *
+ * The basis and the scrambling sequence were recovered from the two headers
+ * the assembly carried, and reproduce both exactly; DVBS2_PORT_NOTES.md sets
+ * out which parts of that are confirmed and which are extrapolated. */
+static void build_plheader(int modcod, uint32_t *out)
+{
+	static const uint32_t rm[6] = {
+		0x55555555, 0x33333333, 0x0f0f0f0f,
+		0x00ff00ff, 0x0000ffff, 0xffffffff
+	};
+	static const uint32_t scramble[2] = { 0xb25e400a, 0x6f7e11c6 };
+	const uint32_t sof = 0x018d2e82;        /* 26 bits, MSB first */
+	int pls = (modcod << 2) | 2;            /* short FECFRAME, no pilots */
+	uint32_t code = 0;
+	uchar bit[PLHEADER_SYM];
+	int i, p, k;
+
+	for (i = 0; i < 6; i++)
+		if ((pls >> 1) & (1 << i))
+			code ^= rm[i];
+
+	for (i = 0; i < 26; i++)
+		bit[i] = (uchar)((sof >> (25 - i)) & 1);
+	for (i = 0; i < 32; i++) {
+		uchar b = (uchar)((code >> (31 - i)) & 1);
+
+		bit[26 + 2 * i] = b;
+		bit[26 + 2 * i + 1] = (uchar)(b ^ (pls & 1));
+	}
+	for (i = 0; i < 64; i++)
+		bit[26 + i] ^= (uchar)((scramble[i / 32] >> (31 - (i & 31))) & 1);
+
+	/* pi/2-BPSK: even symbols on the pi/4 diagonal, odd on 3pi/4, which in
+	 * the QPSK bit map is I = Q = b then I = !b, Q = b. */
+	for (p = 0; p < 3; p++) {
+		uint32_t iw = 0, qw = 0;
+
+		for (k = 0; k < 30; k++) {
+			int n = p * 30 + k, b = bit[n];
+
+			iw = (iw << 1) | (uint32_t)((n & 1) ? !b : b);
+			qw = (qw << 1) | (uint32_t)b;
+		}
+		out[2 * p] = iw << 2;
+		out[2 * p + 1] = qw << 2;
+	}
+}
+
 /* ---------------- PL framing ----------------
  * The frame holds 4 QPSK symbols per byte as IQIQIQIQ. pl_scramble3 holds the
  * matching 4 scrambling codes per byte, 2 bits each, and pl_scramble4 turns a
@@ -192,11 +245,10 @@ static void ldpc_encode(uchar *bchframe)
  * surplus bits carried into the second word. */
 static void build_outbuffer(const uchar *fecframe, uint32_t *out)
 {
-	const uint32_t *plh = (cfg->fec == 0x14) ? pl_header_s14_iq : pl_header_s34_iq;
 	int base, k, w;
 
 	for (w = 0; w < 6; w++)
-		out[w] = plh[w];
+		out[w] = plheader[w];
 
 	for (base = 0; base < FRAME_BYTES; base += 15) {
 		uint32_t iw = 0, qw = 0;
@@ -233,7 +285,7 @@ static void build_outbuffer(const uchar *fecframe, uint32_t *out)
 
 static uint32_t *emit_frame(int overflow)
 {
-	int bbbytes = cfg->bbframe_bits / 8;
+	int bbbytes = KBCH(cfg) / 8;
 	uchar *h = frame;
 	uint32_t *out;
 	int syncd, i;
@@ -250,8 +302,8 @@ static uint32_t *emit_frame(int overflow)
 	h[1] = 0x00;
 	h[2] = (uchar)((UP_BYTES * 8) >> 8);
 	h[3] = (uchar)(UP_BYTES * 8);
-	h[4] = (uchar)(cfg->dfl >> 8);
-	h[5] = (uchar)(cfg->dfl);
+	h[4] = (uchar)(DFL(cfg) >> 8);
+	h[5] = (uchar)DFL(cfg);
 	h[6] = 0x47;
 	h[7] = (uchar)(syncd >> 8);
 	h[8] = (uchar)syncd;
@@ -275,8 +327,13 @@ static uint32_t *emit_frame(int overflow)
 
 /* ---------------- public API ---------------- */
 
-static void reset_state(void)
+/* Changing rate changes the frame geometry, so the part-filled datafield and
+ * the output buffer rotation go with it - the assembly's setup_s14/setup_s34
+ * reset exactly the same state. */
+static void set_rate(const struct dvbs2_short_rate *r)
 {
+	cfg = r;
+	build_plheader(r->modcod, plheader);
 	outbuf_number = 0;
 	df_fill = 0;
 	prev_overflow = 0;
@@ -290,20 +347,21 @@ uint32_t _dvbs2arm_control(uint32_t command, uintptr_t param1)
 			return 0x0130;          /* selects DVB-S, which is
 						 * handled by dvbs_enc.c */
 		outbuf_base = (uchar *)param1;
-		cfg = &cfg_3_4;                 /* the assembly's default */
+		set_rate(&dvbs2_short_rates[6]);        /* 3/4, as the assembly */
 		rolloff_code = 0;
 		bb_scramble_init();
-		reset_state();
 		return 0x0130;                  /* report the version we replace */
-	case 2:
-		if (param1 == 0x14)
-			cfg = &cfg_1_4;
-		else if (param1 == 0x34)
-			cfg = &cfg_3_4;
-		else
-			return 0;
-		reset_state();
-		return (uint32_t)param1;
+	case 2: {
+		unsigned i;
+
+		for (i = 0; i < sizeof(dvbs2_short_rates) /
+			    sizeof(dvbs2_short_rates[0]); i++)
+			if (dvbs2_short_rates[i].fec == param1) {
+				set_rate(&dvbs2_short_rates[i]);
+				return (uint32_t)param1;
+			}
+		return 0;
+	}
 	case 3:
 		if (param1 == 0x35)
 			rolloff_code = 0;
@@ -316,7 +374,7 @@ uint32_t _dvbs2arm_control(uint32_t command, uintptr_t param1)
 		return (uint32_t)param1;
 	case 4:
 		/* TS bits carried per transmitted symbol, scaled by 1e6 */
-		return (uint32_t)((uint64_t)cfg->dfl * 1000000 / FRAME_SYM);
+		return (uint32_t)((uint64_t)DFL(cfg) * 1000000 / FRAME_SYM);
 	default:
 		return 0;
 	}
@@ -324,7 +382,7 @@ uint32_t _dvbs2arm_control(uint32_t command, uintptr_t param1)
 
 uchar *_dvbs2arm_process_packet(uchar *packet188)
 {
-	int dfbytes = cfg->dfl / 8;
+	int dfbytes = DFL(cfg) / 8;
 	uchar up[UP_BYTES];
 	uint32_t *out = 0;
 	int n = 0;
