@@ -70,22 +70,33 @@ static bool pack_message(const char *input, uint8_t *packed) {
 
     // 库会把无法识别的消息截成自由文本，先检查返回的消息类型。
     if (ft8::pack77(msg.c_str(), packed) < 0) return false;
-    if (((packed[9] >> 3) & 7) == 1) {
+    unsigned type = (packed[9] >> 3) & 7;
+    if (type == 4) return true;
+    if (type == 1 || type == 2) {
+        // 定向呼叫中的限定词与 CQ 共用一个呼号字段。
         auto first = msg.find(' ');
+        if (msg.compare(0, 3, "CQ ") == 0) {
+            auto end = msg.find(' ', 3);
+            if (end != std::string::npos &&
+                std::regex_match(msg.substr(3, end-3), std::regex("[A-Z]{1,4}|[0-9]{3}")))
+                first = end;
+        }
         auto second = msg.find(' ', first + 1);
         if (second == std::string::npos) return true;
         std::string field = msg.substr(second + 1);
-        if (field == "RRR" || field == "73") return true;
+        bool cq = msg.compare(0, 3, "CQ ") == 0;
+        if (field == "RRR" || field == "73") return !cq;
 
         // WSJT-X 优先把 RR73 当作网格。R 加空格表示确认网格。
         unsigned value;
         if (std::regex_match(field, std::regex("(R )?[A-R]{2}[0-9]{2}"))) {
             bool ack = field.size() == 6;
+            if (cq && ack) return false;
             if (ack) field.erase(0, 2);
             value = ((field[0] - 'A') * 18 + field[1] - 'A') * 100
                     + std::stoi(field.substr(2));
             if (ack) value |= 0x8000;
-        } else if (std::regex_match(field, std::regex("R?[+-][0-9]{2}"))) {
+        } else if (!cq && std::regex_match(field, std::regex("R?[+-][0-9]{2}"))) {
             bool ack = field[0] == 'R';
             int db = std::stoi(field.substr(ack ? 1 : 0));
             if (db < -50 || db > 50) return false;

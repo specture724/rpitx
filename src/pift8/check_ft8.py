@@ -14,6 +14,15 @@ messages = [
     "K1ABC W9XYZ RRR", "K1ABC W9XYZ RR73", "K1ABC W9XYZ 73",
     "CQ", "HELLO", "HELLO WORLD", "TEST +-. /?73", "73", "123456789ABCDEF012",
     "7FFFFFFFFFFFFFFFFF",
+    "CQ EU W9XYZ", "CQ TEST K1ABC FN42", "CQ A K1ABC FN42", "CQ ZZZZ W9XYZ",
+    "CQ 000 W9XYZ FN42", "CQ 123 K1ABC", "CQ 999 K1ABC/P FN42",
+    "CQ DX K1ABC", "CQ DX K1ABC FN42", " cq  dx k1abc/p fn42 ",
+    "CQ K1ABC/P FN42", "CQ K1ABC/R FN42", "CQ DX K1ABC/R",
+    "CQ K1ABC/P", "CQ K1ABC/R", "CQ CA0ALL/P JN06",
+    "CQ DX K1ABC/P", "CQ DX K1ABC/R FN42", "CQ CA0ALL/R",
+    "CQ DX W9XYZ RR73", "CQ W9XYZ/P", "CQ DX K1A FN42",
+    "K1ABC/P W9XYZ", "K1ABC/R W9XYZ 73", "K1ABC W9XYZ/P R FN42",
+    "K1ABC W9XYZ/R R-31", "K1ABC/P W9XYZ/P RR73", "K1ABC/R W9XYZ/R +05",
 ]
 
 
@@ -37,6 +46,14 @@ if failed:
 
 # 无法无损编码时必须报错，不能悄悄截断或替换字符。
 invalid = [" ", "HELLO!", "HELLO WORLD 73", "800000000000000000", "K1ABC W9XYZ +51"]
+invalid += [
+    "CQ DX K1ABC FN42 EXTRA", "CQ DX K1ABC FN42X", "CQ K1ABC/P FN42AA",
+    "CQ K1ABC/R FN42 73", "CQ K1ABC/PX FN42", "CQ DX K1ABCD/P FN42",
+    "K1ABC/P W9XYZ/R 73", "K1ABC/R W9XYZ/P", "K1ABC W9XYZ/P R+51",
+    "K1ABC/P W9XYZ R-09X",
+    "CQ DX CA0ALL/P", "CQ K1ABC/P 73", "CQ DX K1ABC/P R FN42",
+    "K1ABC W9XYZ/P", "K1A/P W9X/R",
+]
 for message in invalid:
     result = encode(message)
     if result.returncode <= 0 or "FSK tones:" in result.stdout:
