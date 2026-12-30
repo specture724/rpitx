@@ -1,105 +1,49 @@
-
-#include <stdio.h>
-#include <stdlib.h>
-#include <unistd.h>
-#include <string.h>
-#include <errno.h>
-#include <stdarg.h>
-#include <stdint.h>
-#include <math.h>
-#include <time.h>
-#include <signal.h>
-#include <sys/types.h>
+#include "../fm_tones.h"
+#include <librpitx/rpi.h>
+#include <cstdlib>
+#include <cstring>
 #include <sys/stat.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-
-#include <librpitx/librpitx.h>
-
-int FileVCO;
-bool running=true;
-
-fmbasesender *fmmod;
-static double GlobalTuningFrequency=00000.0;
-int FifoSize=100; //10ms
-
-void playtone(float Frequency)
-{
-		float VCOFreq[10];
-		for(int i=0;i<10;i++) VCOFreq[i]=Frequency;
-		fmmod->SetFrequencySamples(VCOFreq,10);
-		
-}
-
-static void
-terminate(int num)
-{
-    running=false;
-	fprintf(stderr,"Caught signal - Terminating\n");
-   
-}
-
 
 int main(int argc, char **argv)
 {
-	float frequency=144.5e6;
-	int SampleRate=400;
-	if (argc >2 ) 
-	{
-		char *sFileVCO=(char *)argv[1];
-		FileVCO = open(sFileVCO, O_RDONLY);
-		
-		 frequency=atof(argv[2]);
-		
-	}
-	if (argc >3 ) 
-	{
-		 SampleRate=(int)atof(argv[3]);
-		
-	}
-	if(argc<=2)
-	{
-		printf("usage : freedv vco.rf frequency(Hz) samplerate(Hz)\n");
-		exit(0);
-	}
-
-	for (int i = 0; i < 64; i++) {
-        struct sigaction sa;
-
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = terminate;
-        sigaction(i, &sa, NULL);
+    bool offline = argc > 1 && !strcmp(argv[1], "-S");
+    if (offline) { ++argv; --argc; }
+    if (argc < 3 || argc > 4) {
+        fprintf(stderr, "usage: freedv [-S] vco.rf frequency_Hz [symbols_per_second]\n");
+        return 1;
     }
-
-	fmmod=NewFmSender(frequency,/*100**/SampleRate*10,14,FifoSize); //400 bits*100 for 800XA	
-	padgpio pad;
-	pad.setlevel(7);// Set max power
-	
-	
-	short VCOFreq;
-	while(running)
-	{
-		int ByteRead=read(FileVCO,&VCOFreq,sizeof(short));
-		if(ByteRead==sizeof(short))
-		{
-			
-			playtone(VCOFreq);
-		}
-		else
-			running=false;
-		/*else
-		{
-			lseek(FileVCO,0,SEEK_SET);
-			ByteRead=1;	
-		}*/	
-	}
-	
-	printf("End of Tx\n");
-    close(FileVCO);
-	delete fmmod;
-	return 0;
+    char *end;
+    double frequency = strtod(argv[2], &end);
+    if (*end || !(frequency >= 1 && frequency <= 1.6e9)) return 1;
+    long rate = 400;
+    if (argc == 4) {
+        rate = strtol(argv[3], &end, 10);
+        if (*end || rate < 1 || rate > INT32_MAX / 10) return 1;
+    }
+    FILE *file = fopen(argv[1], "rb");
+    if (!file) { perror(argv[1]); return 1; }
+    struct stat st;
+    if (fstat(fileno(file), &st) || (S_ISREG(st.st_mode) &&
+            (!st.st_size || st.st_size % sizeof(int16_t)))) {
+        fclose(file);
+        return 1;
+    }
+    FmTones tones;
+    if (!tones.start(frequency, offline, rate * 10)) { fclose(file); return 1; }
+    if (!offline && !host_is_rp1()) {
+        padgpio pad;
+        pad.setlevel(7);
+    }
+    int16_t hz;
+    size_t bytes = 0;
+    bool received = false;
+    while (tones.active() && (bytes = fread(&hz, 1, sizeof(hz), file)) == sizeof(hz)) {
+        float block[10];
+        std::fill_n(block, 10, hz);
+        tones.sweep(block, 10);
+        received = true;
+    }
+    int error = !received || bytes || ferror(file);
+    if (fclose(file)) error = 1;
+    return error | tones.finish();
 }
-	
-
-
-
