@@ -14,6 +14,42 @@
 
 #include <stdint.h>
 
+#ifdef __cplusplus
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+// 普通选项只接受十进制整数，带单位的选项在换算后检查范围和整数性。
+static inline uint32_t checked_number(char option, const char *arg,
+                                      uint32_t minimum, uint32_t maximum,
+                                      bool metric = false)
+{
+    char *end;
+    errno = 0;
+    long double value = metric ? std::strtold(arg, &end) : std::strtol(arg, &end, 10);
+    bool valid = !errno && end != arg && *arg >= '0' && *arg <= '9';
+    if (metric && *end) {
+        end += std::strspn(end, " \t");
+        switch (*end) {
+        case 'k': case 'K': value *= 1000; break;
+        case 'm': case 'M': value *= 1000000; break;
+        case 'g': case 'G': value *= 1000000000; break;
+        default: valid = false;
+        }
+        if (*end) ++end;
+    }
+    if (!valid || *end || (arg[0] == '0' && (arg[1] == 'x' || arg[1] == 'X')) ||
+        !std::isfinite(value) || value < minimum || value > maximum ||
+        std::trunc(value) != value) {
+        std::fprintf(stderr, "Invalid -%c value: %s\n", option, arg);
+        std::exit(1);
+    }
+    return static_cast<uint32_t>(value);
+}
+#endif
+
 // makes strcasecmp() and strncasecmp() available when including optparse.h
 #ifdef _MSC_VER
     #include <string.h>
