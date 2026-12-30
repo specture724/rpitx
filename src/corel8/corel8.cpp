@@ -16,25 +16,17 @@
 
 #include <librpitx/librpitx.h>
 #include "costas8.h"
+#include "../finish_sender.h"
 
-float frequency=14.07e6;
-bool running=true;
+volatile sig_atomic_t running=1;
 
-//ngfmdmasync *fmmod;
-fskbasesender *fsk;
-static double GlobalTuningFrequency=00000.0;
-
-
-void Encode(char Symbol,unsigned char *Tab,int Upsample)
+static bool parseFrequency(const char *arg, double &frequency)
 {
-        for(int i=0;i<8;i++)
-        {
-
-            fprintf(stderr,"freq %d -> %c\n",4*(Costas8[Symbol][i]-1),Symbol);
-            for(int j=0;j<Upsample;j++)
-                Tab[i*Upsample+j]=(Costas8[Symbol][i]-1);
-    	    
-        }    
+    char *end;
+    errno = 0;
+    frequency = strtod(arg, &end);
+    return !errno && end != arg && !*end && !arg[strspn(arg, "+-0123456789.eE")]
+        && frequency >= 1 && frequency <= 1.6e9;
 }
 
 void wait_every(
@@ -55,28 +47,42 @@ static void
 terminate(int num)
 {
     running=false;
-	fprintf(stderr,"Caught signal - Terminating\n");
    
 }
 
 
 int main(int argc, char **argv)
 {
-	char *Message="F5OEO";
-	int SampleRate=4;
-	if (argc >2 ) 
-	{
-		 frequency=atof(argv[1]);
-		Message=argv[2];
-	}
-	
-	if(argc<=2)
-	{
-		printf("usage : corel8 frequency(Hz) Message\n");
-		exit(0);
-	}
+    const bool offline = argc > 1 && !strcmp(argv[1], "-S");
+    const int first = offline ? 2 : 1;
+    double frequency;
+    if (argc != first + 2 || !parseFrequency(argv[first], frequency)) {
+        fprintf(stderr, "usage: corel8 [-S] frequency(Hz) Message\n");
+        return 1;
+    }
+    const auto *message = reinterpret_cast<const unsigned char *>(argv[first + 1]);
+    const size_t length = strlen(argv[first + 1]);
+    constexpr int SR = 4, Deviation = 4, Upsample = 100, FifoSize = 8 * 21;
+    if (!length || length > 20) return 1;
 
-	for (int i = 0; i < 64; i++) {
+    // 同步行和各字节共用同一张表，上采样由发送器完成。
+    unsigned char TabSymbol[FifoSize];
+    int count = 0;
+    for (size_t i = 0; i <= length; ++i) {
+        unsigned index = i ? message[i - 1] : 1;
+        if (index >= sizeof(Costas8) / sizeof(Costas8[0])) return 1;
+        for (unsigned char tone : Costas8[index])
+            TabSymbol[count++] = tone - 1;
+    }
+    if (offline) {
+        printf("{\"symbol_rate\":%d,\"spacing_hz\":%d,\"upsample\":%d,\"symbols\":[",
+               SR, Deviation, Upsample);
+        for (int i = 0; i < count; ++i)
+            printf("%s%d", i ? "," : "", TabSymbol[i]);
+        puts("]}");
+        return fflush(stdout) || ferror(stdout);
+    }
+	for (int i : {SIGINT, SIGTERM, SIGHUP}) {
         struct sigaction sa;
 
         memset(&sa, 0, sizeof(sa));
@@ -86,40 +92,17 @@ int main(int argc, char **argv)
 
 	
 		
-	short VCOFreq;
-    
-    
-    int NbSymbol=5;
-    
-    int SR = 4;
-	float Deviation = 4;
-    int Upsample=100;
-	int FifoSize = 8*(20+1); //8 symbols * 20 caracters max, 1 Symbol SYNC
-	fsk=NewFskBurst(frequency, SR, Deviation, 14, FifoSize,Upsample,0.4);
-
-	unsigned char TabSymbol[FifoSize];
-    NbSymbol=strlen(Message);
-	fprintf(stderr,"Nb Symbols=%d\n",NbSymbol);
+    auto *fsk = NewFskBurst(frequency, SR, Deviation, 14, FifoSize, Upsample, 0.4);
     dbg_setlevel(1);
-    while(running)
+    while(running && fsk->ok())
     {
         fprintf(stderr,"Wait next minute\n");
         wait_every(1);
         if(!running) break;
         fprintf(stderr,"Begin Tx\n");
-        unsigned char *TabChar=TabSymbol;        
-        Encode(1,TabChar,1);
-        TabChar+=8;    
-        for(int symbol=0;(symbol<NbSymbol)&&running;symbol++)
-        {
-            Encode(Message[symbol],TabChar,1);
-            TabChar+=8;
-        }
-        fsk->SetSymbols(TabSymbol, (NbSymbol+1)*8);
-       fsk->stop();
+        if (running) fsk->SetSymbols(TabSymbol, count);
     }    
-	delete fsk;
-	return 0;
+	return finish_sender(fsk);
 }
 	
 
