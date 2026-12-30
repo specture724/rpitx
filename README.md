@@ -17,7 +17,7 @@ Be sure to have git package installed :
 sudo apt-get update
 sudo apt-get install git
 ```
-You can now clone the repository. A script (install.sh) is there for easy installation. You could inspect it and make steps manualy in case of any doubt. You can note that /boot/config.txt should be prompt to be modified during the installation. If it is not accepted, **rpitx** will be unstable.  
+Review `install.sh` before installation. The Pi 5 installation leaves the boot clock configuration unchanged.
 
 This fork keeps the DSP/transmitter dependencies (csdr, librpitx,
 ft8_lib) as git submodules, so clone with --recursive:
@@ -47,7 +47,7 @@ sudo reboot
 | Pi3B|OK|
 | Pi3B+|OK|
 | Pi4|In beta mode|
-| Pi5|OK (RP1 backends, see below)|
+| Pi5|RP1 backends, offline validation below|
 
 On the Raspberry Pi 5 the output pin depends on the frequency - see the
 Pi 5 section below - but on every other model, plug a wire on GPIO 4,
@@ -59,42 +59,71 @@ The Raspberry Pi 5 uses the RP1 south bridge, which drops the BCM2835
 PLL/PWM/PCM DMA paths the original rpitx relies on. This fork adds RP1
 backends so the most useful modes transmit again.
 
-Run the tools with `sudo` (they need /dev/pio0 and write the PCIe ASPM
-policy so GPIO reads stay fast). A reboot after install is recommended.
+PIO requires access to `/dev/pio0`. Clock control uses privileged hardware access.
+The checks below run as an ordinary user. They leave the GPIO outputs disabled.
 
-## What works on Pi 5
+## Pi 5 build and verification
 
-All of it. The tools do not choose a backend themselves - a
-factory in librpitx picks one from the requested carrier:
+Run from the repository root with the build dependencies, libsamplerate0-dev, Python 3 and SoX
+installed. The ARM comparison needs arm-linux-gnueabihf-gcc and AArch32
+execution support. The build uses the headers and static archive from
+`src/librpitx`. Rebuild all clients together after changing the sender interfaces.
+
+```sh
+mkdir -p .phase2
+export TMPDIR="$PWD/.phase2"
+make -C src/librpitx/tx0 load
+make -C src -j3 all ../piofm ../pio_fsk ../piam ../pifm ../pidcf77
+make -C src check check-arm check-iq
+```
+
+The checks cover software timing, input validation, audio conversion and
+coding. Measuring carrier accuracy, the spectrum, symbol timing at the pin
+and receiver lock requires a separate RF test. See the [validation record](PI5_VALIDATION.md)
+and [RTL-SDR measurements](CHAMBER.md).
 
 | Backend | Used for | Carrier range | Timing |
 |---|---|---|---|
-| RP1 PIO + its DMA | FM/AM/IQ sample streams | up to 25 MHz | sample-exact, DMA paced |
-| `pll_video` + CPU | everything above that, and all OOK/FSK bursts | up to 1.6 GHz | CPU paced, measured 1.4 ppm over a 12.6 s FT8 frame |
-| PIO bit-serial + NCO | DVB-S and DVB-S2 (PSK) | 25 MHz, UHF on a harmonic | DMA paced, carrier exact to 0.02 Hz |
+| RP1 PIO + DMA | FM/AM/IQ sample streams | below 1 MHz | half-periods with accumulated timing correction |
+| RP1 PIO + DMA | FM/AM/IQ sample streams | 1 to 20 MHz inclusive | 100 Mbit/s serial output, 32-bit phase accumulator |
+| `pll_video` + CPU | higher carriers and OOK/FSK bursts | up to 1.6 GHz requested | absolute deadlines |
+| PIO bit-serial + NCO | DVB-S and DVB-S2 | fundamental up to 25 MHz | 32-bit phase accumulator |
 
 | Tool | Status | Notes |
 |---|---|---|
-| `tune` | works | two bands, see below |
-| `rpitx -m RF/RFA/IQ/IQFLOAT` | works | PIO under 25 MHz, pll_video above |
-| `piofm`, `pio_fsk` | works | standalone PIO tools, HF only |
-| `morse`, `sendook` | works | carrier keyed by the pad's OD bit |
-| `pocsag`, `pift8`, `corel8` | works | FSK by rewriting `fbdiv_frac` |
-| `piopera` | works | OOK envelope |
-| `pisstv`, `pirtty`, `pifsq`, `pichirp`, `foxhunt` | works | FM, runs of equal samples are coalesced |
-| `freedv`, `pifmrds` | works | high sample rates, still paced correctly |
-| `sendiq`, `spectrumpaint` | works | polar (frequency + keyed envelope) |
-| `dvbrf -m dvbs` | works | QPSK by phase-accumulator synthesis on the PIO |
-| `dvbrf -m dvbs2` | works | QPSK short frames, all ten code rates |
+| `tune`, `rpitx -m VFO` | built | fixed carrier, see routing below |
+| `rpitx -m RF/RFA/IQ/IQFLOAT` | built | RF/RFA records are 16 bytes each. IQ input uses interleaved signed 16-bit or float32 pairs. |
+| `piofm`, `pio_fsk` | built | PIO on GPIO4 |
+| `morse`, `sendook` | built | timed OOK |
+| `pocsag`, `pift8`, `corel8` | built | FSK |
+| `piopera` | built | 239 amplitude symbols |
+| `pisstv`, `pirtty`, `pifsq`, `pichirp`, `foxhunt` | built | FM |
+| `freedv`, `pifmrds` | built | sample streams |
+| `pissb`, `piam`, `pifm` | built | 48 kHz mono or stereo audio to IQ or samplerf records |
+| `sendiq`, `spectrumpaint` | built | polar I/Q or frequency and amplitude |
+| `dvbrf -m dvbs` | encoder checked | 2000 packets compared with ARM assembly |
+| `dvbrf -m dvbs2` | encoder checked | QPSK short frames, ten code rates |
 
-Two things behave differently from the BCM2835 original:
+`sendiq -S` emits interleaved float32 pairs without GPIO access. Supported
+input types are i16, u8, float and double. Rates above 200 kS/s and up to
+3.2 MS/s use libsamplerate with a low-pass filter. The output sample rate is
+the input rate divided by the smallest integer that brings it within 200 kS/s,
+rounded to the nearest Hz. `rpitx -S` exports converted samples in IQ,
+IQFLOAT, RF and RFA modes. See `make -C src check-iq` for examples.
 
-- **Amplitude is one bit.** The BCM path varies the pad drive strength per
-  sample to get 8 amplitude levels. Neither RP1 path can do that, so AM is
-  an on/off envelope and SSB is polar FM plus keying. Voice is intelligible
-  but distorted.
-- **A tool killed with SIGKILL cannot clean up**, so it may leave the
-  carrier running and `pll_video` borrowed. Ctrl-C is fine.
+For AM and OOK above 100 MHz the tool now transmits a square-wave
+fundamental at the requested carrier divided by the smallest odd integer
+that stays inside the RP1 GPCLK pad's 100 MHz limit, so keep the SDR
+tuned to the requested carrier and receive that odd harmonic. The
+tool prints the fundamental when it makes this substitution.
+
+PIO uses a binary envelope below 1 MHz and pulse density modulation
+per 32 serial bits from 1 through 20 MHz. Above 20 MHz, the PLL stays
+locked while centered PWM controls the envelope. AM rounds eight times
+the absolute input, polar IQ truncates eight times the magnitude, and
+frequency/amplitude mode rounds Q. Level 0 mutes the output and levels
+1 through 8 give duty cycles from 1/8 through 8/8. Measure the envelope
+after filtering out the switching components. See [measurements](CONTINUOUS.md).
 
 ### DVB-S
 
@@ -106,15 +135,24 @@ assembly only existed to hit 15 us/packet on a 700 MHz Pi 1.
 The modulator streams the carrier itself rather than a sample stream. The
 BCM2835 path clocks a serialiser at carrier*phases and rotates a repeating
 pattern to step the phase; on the RP1 the PIO clock divider has only 8
-fractional bits, and that error is multiplied by the harmonic, so instead the
-serialiser runs at an exact integer division of the 200 MHz PIO clock and the
+fractional bits, and that error is multiplied by the harmonic, so the
+serialiser runs at a fixed division of the 200 MHz PIO clock and the
 carrier comes from a 32-bit phase accumulator. Frequency is then exact to
 ~0.02 Hz and phase steps stay exact for any number of phases.
 
-It is limited by DMA throughput, not the PIO: measured 5.89 Mword/s
-(188 Mbit/s) with 32 KB buffers, so the serial rate is held at 100 Mbit/s and
-the carrier ceiling is 25 MHz. UHF is reached on an odd harmonic, as it is on
-the BCM2835. A 20 second run at 434 MHz / 250 kSym/s showed no underruns.
+The serializer uses dividers 3, 2.5 or 2, retaining at least four bits per
+fundamental cycle and symbol. The ceiling is 25 MHz. UHF uses an odd
+harmonic. DVB-S and DVB-S2 share the same TX0 queue. A 4 MiB ring feeds
+256 KiB segments through the RP1 DMA controller. A late producer gets a
+write error. Closing a stream drains the submitted data.
+
+On Pi 5, DVB transmission requires /dev/pio0 and /dev/rpitx-tx0.
+Install matching kernel headers and the acl package. Run
+`make -C src/librpitx/tx0 load` as the transmitting user after each boot.
+This loads an out-of-tree module and grants that user write access.
+After rebuilding the module, stop DVB and unload it with
+`sudo rmmod rpitx_tx0` before loading the new build.
+Offline phase export with `-S` and BCM transmission work independently of TX0.
 
 ### DVB-S2
 
@@ -126,10 +164,7 @@ The C then goes past it. The assembly had QPSK short frames at FEC 1/4 and 3/4
 only; the rewrite covers all ten code rates the standard defines for short
 frames - 1/4, 1/3, 2/5, 1/2, 3/5, 2/3, 3/4, 4/5, 5/6, 8/9. That is cheap
 because the BCH is t=12 at every one of them and the frame is always 16200
-bits, so only the LDPC table and the PLHEADER change with the rate. The eight
-new rates have no assembly to be compared against, so they rest on the
-standard-derived checks below; the PLHEADER note in the port notes says which
-part of that is extrapolated rather than confirmed.
+bits. The PLHEADER for each rate is checked against GNU Radio.
 
 ```sh
 sudo ./dvbrf -m dvbs2 -c 3/4 -i stream.ts -f 434e6 -s 250000 -l
@@ -139,7 +174,7 @@ sudo ./dvbrf -m dvbs2 -c 3/4 -i stream.ts -f 434e6 -s 250000 -l
 DVB-S2, which always transmitted 3/4 at 0.35 whatever was asked for. An
 unsupported code rate is now an error rather than a silent substitution.
 
-The rewrite is checked two ways, both under `src/dvb`: `dvbs2_oracle_test.sh`
+The `src/dvb/dvbs2_oracle_test.sh` script
 diffs it against the original assembly, which still runs natively because the
 Cortex-A76 executes AArch32 at EL0, and `dvbs2_enc_test.c` checks the output
 against rules taken from the standard - BCH syndromes in GF(2^14), the LDPC
@@ -148,7 +183,11 @@ into a MODCOD - and finally takes the phases `dvbrf` would transmit and
 decodes them back into the transport stream, at every code rate. See
 `src/dvb/DVBS2_PORT_NOTES.md`.
 
-It has not been transmitted on air.
+`dvbrf -S` writes one byte per QPSK phase index to standard output with
+GPIO disabled. For an odd harmonic n, the phase index is multiplied by n
+modulo 4 before serialization so the selected harmonic carries the intended
+phase. Run `make -C src check-dvb-rx` with FFmpeg, NumPy, GNU Radio DTV and
+a DVB-S2 capable leandvb on PATH to check the baseband stream.
 
 Anything still using the BCM2835 DMA path now stops with a clear message
 instead of writing into unrelated RP1 registers.
@@ -160,23 +199,25 @@ output pin changes with it**:
 
 | Frequency | Synthesised by | Output pin |
 |---|---|---|
-| exact divide of 200 MHz (100, 50, 25, 10 MHz ...) | GP0 divider off `pll_sys` | **GPIO4** (header pin 7) |
-| everything else, up to 1.6 GHz | `pll_video` PLL -> GP2 | **GPIO6** (header pin 31) |
+| exact divide of 200 MHz below 100 MHz (50, 25, 10 MHz ...) | GP0 divider off `pll_sys` | **GPIO4** (header pin 7) |
+| 100 MHz and everything else, up to 1.6 GHz | `pll_video` PLL -> GP2 | **GPIO6** (header pin 31) |
 
 GP0 is a clock *divider*, not a PLL: asking it for a non-integer ratio
 makes it dither between two divisors and the output becomes a comb of
 spurs instead of a carrier (200/1.3333 for 150 MHz was a bad case). So
-GP0 is only used when `pll_sys` divides exactly; anything else goes to
-`pll_video`, which is a real PLL and can be followed by a large integer
-divider.
+GP0 is only used for exact `pll_sys` divides below 100 MHz; 100 MHz and
+above always goes to `pll_video`, which is a real PLL and can be followed
+by a large integer divider.
 
 The high band works the way the BCM2835 port does: a fractional-N PLL is
 retuned to the carrier. RP1's `pll_video` is idle unless a DPI/DSI panel
 is attached, so rpitx borrows it and hands it back on exit. Its 24-bit
 feedback fraction gives ~1-3 Hz resolution anywhere in the band (the
-BCM2835 has 20 bits). Measured with RP1's on-chip frequency counter, the
-VCO is exact from 600 MHz to 2 GHz; 1.6 GHz is used as a conservative
-ceiling.
+BCM2835 has 20 bits). The VCO limit in the driver is 1.6 GHz. For
+modulation, the planner prefers a divider that can sustain offsets up to
+±125 kHz without changing the integer feedback divider. FC3 measures
+the PLL output after post-division using the same crystal as the PLL.
+Absolute frequency accuracy needs an external reference.
 
 ### Spectral purity: prefer an integer-N frequency
 
@@ -210,26 +251,23 @@ Calibrate against a signal of known frequency, not against an
 uncalibrated RTL-SDR - a dongle without a TCXO is routinely 50-100 ppm
 off, which looks like 30-100 kHz of "error" at UHF.
 
-Two caveats:
+The clock backend checks for active users of `pll_video` before taking
+control. Modulated PLL output stays on GPIO6. Normal shutdown restores
+the saved clock state. SIGKILL prevents cleanup. `tune -e` deliberately
+leaves the carrier enabled. `tune -s` disconnects matching RP1 clock
+outputs on GPIO4 and GPIO6 and leaves the shared PLL alone.
 
-- **Borrowing `pll_video` disables DPI/DSI display output** while a
-  transmit tool is running. It is restored on exit - but a tool killed
-  with SIGKILL cannot restore it, and `tune -k` deliberately leaves the
-  carrier (and the PLL) running.
-- Above 200 MHz you must move your wire from GPIO4 to **GPIO6**. rpitx
-  prints a reminder when it switches bands.
-
-The high band is not carrier-only: the modulated modes reach it too, by
-keying or retuning `pll_video` from the CPU instead of streaming samples
-through the PIO. Only the standalone `piofm`/`pio_fsk` tools are PIO-only
-and therefore still capped at ~25 MHz.
+Above 20 MHz the FM, AM and IQ sample senders use `pll_video`.
+`piofm` is limited to 20 MHz. `pio_fsk` alternates 10 and 20 kHz.
+DVB uses a separate phase sender on GPIO4.
 
 ## Frequency constraints of the PIO backends
 
-The PIO waveform is a variable-period square wave: carrier =
-`PIO_CLK / (2 * (P+3))` with `P >= 1`, so the ceiling is ~25 MHz and the
-period is quantized in integer half-cycles (fine below ~1 MHz, coarse at
-HF). The sample rate must stay at or below the carrier (`X >= 2`).
+Below 1 MHz, `rp1::PioTiming` uses `P = round(PIO_CLK/(2f)) - 4`.
+Each sample needs room for the instruction overhead and one half-period.
+From 1 through 20 MHz the serial sender accumulates phase for each bit.
+Instantaneous frequency including deviation must stay positive and within
+20 MHz. A retune across the 1 or 20 MHz boundary changes the sender.
 
 ## Examples
 
@@ -289,6 +327,15 @@ Spectrum painting of your face using the raspicam for fun !
 Broadcast FM with RDS. You should receive it with your SDR. This is the modulation that you should hear on your classical FM Radio receiver, but at this time, the frequency is too high.
 
 ### Single Side Band modulation (SSB) ###
+
+`./pissb input.wav output.wav` writes stereo float32 IQ at 48 kHz.
+Use `-L` for the lower sideband or `-S` for raw float32 IQ on stdout.
+`./testssb.sh -S input.wav`, `./testam.sh -S input.wav` and
+`./testnfm.sh -S input.wav` use SoX to convert the input to 48 kHz and
+write IQFLOAT, RFA and RF data respectively with no GPIO access.
+`piam -e` maps audio to a unipolar envelope and `pifm -n` uses a 7 kHz
+peak deviation at full scale.
+
 ![SSB](/doc/ssbrpitx.png)
 This is the classical Hamradio analog voice modulation. Use your SDR in USB mode.
 
