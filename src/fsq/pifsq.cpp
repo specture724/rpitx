@@ -41,33 +41,16 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <librpitx/librpitx.h>
+#include "../fm_tones.h"
+#include <iterator>
 
-#define TONE_SPACING            8789           // ~8.7890625 Hz
-#define BAUD_2                  7812          // CTC value for 2 baud
-#define BAUD_3                  5208          // CTC value for 3 baud
-#define BAUD_4_5                3472          // CTC value for 4.5 baud
-#define BAUD_6                  2604          // CTC value for 6 baud
-
-#define LED_PIN                 13
-
-#define bool char
-#define false 0
-#define true 1
-
-// Global variables
-
-unsigned long freq = 0;//7105350;   // Base freq is 1350 Hz higher than dial freq in USB
+static FmTones tones;
 uint8_t cur_tone = 0;
 static uint8_t crc8_table[256];
 char callsign[10] = "F5OEO";
 char tx_buffer[40];
 uint8_t callsign_crc;
-int FileText;
-fmbasesender *fsqmod=NULL;
-int FifoSize=1000; 
-float Frequency=0;
-// Global variables used in ISRs
-volatile bool proceed = false;
+double Frequency=0;
 
 // Define the structure of a varicode table
 typedef struct fsq_varicode
@@ -180,11 +163,11 @@ const Varicode code_table[]  =
 	{13,  {28, 00}}, // CR
 	{10,  {28, 00}}, // LF
 	{0,   {28, 30}}, // IDLE
-	{241, {10, 31}}, // plus/minus
-	{246, {11, 31}}, // division sign
-	{248, {12, 31}}, // degrees sign
-	{158, {13, 31}}, // multiply sign
-	{156, {14, 31}}, // pound sterling sign
+	{177, {10, 31}}, // ±
+	{247, {11, 31}}, // ÷
+	{176, {12, 31}}, // °
+	{215, {13, 31}}, // ×
+	{163, {14, 31}}, // £
 	{8,   {27, 31}}  // BS
 };
  
@@ -255,31 +238,10 @@ void encode_char(int ch)
 void encode_tone(uint8_t tone)
 {
 	cur_tone = ((cur_tone + tone + 1) % 33);
-	//printf("Current tone =%d\n",cur_tone);
-	//WriteTone(1000 + (cur_tone * TONE_SPACING*0.001),500000L);
-	
-	int count=0;   
-	while(count<1000)
-	{
-			int Available=fsqmod->GetBufferAvailable();
-			if(Available>FifoSize/2)
-			{	
-					int Index=fsqmod->GetUserMemIndex();			
-					for(int j=0;j<Available;j++)
-					{
-							fsqmod->SetFrequencySample(Index+j,1000 + (cur_tone * TONE_SPACING*0.001));
-							count++;
-							
-					}
-									
-			}
-			else
-				usleep(100);	
-		
-	
-	}
-			
-	//TO DO FREQUENCY PI si5351.set_freq((freq * 100) + (cur_tone * TONE_SPACING), 0, SI5351_CLK0);
+	if (!tones.active()) return;
+	float samples[1000];
+	std::fill_n(samples, 1000, 1000.f + cur_tone * (36000.f / 4096));
+	tones.sweep(samples, 1000);
 }
  
 // Loop through the string, transmitting one character at a time.
@@ -311,7 +273,9 @@ void encode(char *str)
 	// Now do the rest of the message
 	while (*str != '\0')
 	{
-		encode_char(*str++);
+		if (!tones.active())
+			break;
+		encode_char((unsigned char)*str++);
 	}
 	   
 	// Turn off the output
@@ -352,19 +316,34 @@ uint8_t crc8(char * text)
  
 int main(int argc, char **argv)
 {
+	bool offline = argc > 1 && !strcmp(argv[1], "-S");
+	if (offline) { ++argv; --argc; }
+	if (argc > 2 && !strcmp(argv[1], "-c")) {
+		if (!*argv[2] || strlen(argv[2]) >= sizeof(callsign) ||
+		    strspn(argv[2], "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/") != strlen(argv[2]))
+			return 1;
+		strcpy(callsign, argv[2]);
+		argv += 2;
+		argc -= 2;
+	}
 	char *sText;
-	if (argc > 2) 
+	if (argc == 3 && *argv[1])
 	{
 		sText=(char *)argv[1];
 		//FileText = open(argv[1], O_RDONLY);
 
 		
-		Frequency = atof(argv[2]);
+		char *end;
+		Frequency = strtod(argv[2], &end);
+		if (*end || !(Frequency >= 1 && Frequency <= 1.6e9 - 1282)) {
+			fprintf(stderr, "pifsq: invalid frequency\n");
+			return 1;
+		}
 	}
 	else
 	{
-		printf("usage : pifsq StringToTransmit Frequency(in Hz)\n");
-		exit(0);
+		fprintf(stderr, "usage: pifsq [-S] [-c callsign] message frequency_Hz\n");
+		return 1;
 	}
   
 	// Initialize the CRC table
@@ -377,15 +356,22 @@ int main(int argc, char **argv)
 	// We are building a directed message here, but you can do whatever.
 	// So apparently, FSQ very specifically needs "  \b  " in
 	// directed mode to indicate EOT. A single backspace won't do it.
-	sprintf(tx_buffer, "%s:%02x%s%s", callsign, callsign_crc,sText,"  \b  ");
+	int length = snprintf(tx_buffer, sizeof(tx_buffer), "%s:%02x%s%s",
+	                      callsign, callsign_crc, sText, "  \b  ");
+	if (length < 0 || (size_t)length >= sizeof(tx_buffer)) {
+		fprintf(stderr, "pifsq: message too long\n");
+		return 1;
+	}
 	
-	int SR=2000;
-	fsqmod = NewFmSender(Frequency,SR,14,FifoSize);
+	for (const unsigned char *p = (unsigned char *)tx_buffer; *p; ++p) {
+		if (std::none_of(std::begin(code_table), std::end(code_table),
+		                 [p](const Varicode &v){ return v.ch == *p; })) return 1;
+	}
+	if (!tones.start(Frequency, offline, 2000)) return 1;
 
 	encode(tx_buffer);
 		
-  	fsqmod->stop();
-	delete(fsqmod);
+	return tones.finish();
 	
 }
  
