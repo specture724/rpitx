@@ -30,6 +30,7 @@
 #include "stdio.h"
 #include "cstring"
 #include <stdlib.h>
+#include <errno.h>
 #include <sys/types.h>
        #include <sys/stat.h>
        #include <fcntl.h>
@@ -38,11 +39,12 @@
 #include <signal.h>
  #include <unistd.h>
 #include <librpitx/librpitx.h>
-bool running=true;
+#include "../finish_sender.h"
+volatile sig_atomic_t running=1;
 //#define  __VCpp__  TRUE
 
 // Grobal Variables
-float Frequency=0;
+double Frequency=0;
 
 static const short int pseudo_sequence[51] = {
 	1,1,1,0,0,0,0,1,0,1, 0,1,0,1,1,1,1,1,1,0, 0,1,1,0,1,1,0,1,0,0, 0,0,0,0,0,1,1,0,0,1,
@@ -61,12 +63,12 @@ const char sampleCall[7] = "AA1AA";
 
 // Declaration of functions
 
-void genn_opera(float mode);
+int genn_opera(double mode, bool offline);
 void generate_call(char call[7], char call_coded[45]);
 void add_crc16(char call_coded[45], char vector[52]);
-void scramble(char vector[52], short int symbol_coding[119]);
-void Walsh_Hammered_code(short int symbol_coding[119], short int vector_to_tx[51]);
-void interleave(short int vector_to_tx[51], short int symbol_interleaving[119]);
+void scramble(char vector[52], short int vector_to_tx[51]);
+void Walsh_Hammered_code(short int vector_to_tx[51], short int symbol_coding[119]);
+void interleave(short int symbol_coding[119], short int symbol_interleaving[119]);
 void ManchesterEncode(short int symbol_interleaving[119], short int symbol[239]);
 char chr_norm_opera(char bc);
 
@@ -74,83 +76,65 @@ void print_short_int(const char caption[], short int code[239], int length);
 void print_str(const char caption[250], char code[52]);
 void strcpy_w(char s1[52], char s2[52], int length);
 void strcat_w(char s1[52], char s2[52], int lenS1, int lenS2);
-void encodepitx(short int *code, int length,float Nop);
+int encodepitx(short int *code, int length, int perSymbol);
+static constexpr int SR = 12500;
 
-#ifdef __VCpp__
-//**********************************
-// main forVisual C++
-int _tmain(int argc, _TCHAR* argv[])
-//**********************************
+static bool parseNumber(const char *arg, double &value)
 {
-	_tsetlocale(LC_ALL, _T(""));  //Change Unicode to OS-Default locale
-#else
-	int main(int argc, char* argv[])
-//**********************************
-	{
-#endif
-	int i = 0;
-    //char s1 = 0x00;
-	char s2[7] = "";
+    char *end;
+    errno = 0;
+    value = strtod(arg, &end);
+    return !errno && end != arg && !*end && !arg[strspn(arg, "+-0123456789.eE")];
+}
 
-	
-	switch (argc)
-	{
-	   case 1 : // Help required
-       case 2 : // Help required 
-         case 3 : // Help required 
-	   {
-		 printf("Usage : %s CALLSIGN OperaMode[0.5,1,2,4,8} \n", argv[0]);
-	
-		 return 0;
-	   }
-	   case 4:  // 3 arguments
-	   {		 
-		 //s1 = (char)argv[1][0]; 
-		         
-			// range check
-			if (!((argv[1][0] >= '0' && argv[1][0] <= '9') || (argv[1][0] >= 'A' && argv[1][0] <= 'Z') ||
-				  (argv[1][0] >= 'a' && argv[1][0] <= 'z')))
-	        {
-		        printf("%s\n","Callsign must be began with an alphan/numeric character");
-		        
-		        return 0;
-	        }
-	        DEBUG = 0; i = 0;
-	        while (argv[1][i] != 0 && i < 7)
-	        {
-		        call[i] = argv[1][i]; call[++i] = 0x00;
-	        }
-            float Mode=atof(argv[2]);
+static bool validCall(const char *s)
+{
+    // 数字对齐到第三位，后缀只能容纳一至三个字母。
+    const size_t n = strlen(s);
+    if (n < 3 || n > 6) return false;
+    const size_t digit = chr_norm_opera(s[2]) >= 27 ? 2 : 1;
+    if (chr_norm_opera(s[digit]) < 27 || n <= digit + 1 || n > digit + 4)
+        return false;
+    for (size_t i = 0; i < n; ++i) {
+        int c = chr_norm_opera(s[i]);
+        if (!c || (i > digit && c >= 27)) return false;
+    }
+    return true;
+}
 
-            Frequency=atof(argv[3]);
-                        
-			genn_opera(Mode);
-			return 0;
-	    
-	   }
-	   
-	   default:
-	   {
-    	   printf("Usage : %s CALLSIGN OperaMode[0.5,1,2,4,8} file.rfa \n", argv[0]);
-		   break;
-	   }
-  } // end of switch argc
-  return 0;
-} // end of _tmain
+int main(int argc, char **argv)
+{
+    const bool offline = argc > 1 && !strcmp(argv[1], "-S");
+    const int first = offline ? 2 : 1;
+    double mode;
+    if (argc != first + 3 || !validCall(argv[first])
+        || !parseNumber(argv[first + 1], mode)
+        || !parseNumber(argv[first + 2], Frequency)
+        || Frequency < 1 || Frequency > 1.6e9) {
+        fprintf(stderr, "usage: piopera [-S] CALLSIGN mode(0.5,1,2,4,8,16,32) frequency(Hz)\n");
+        return 1;
+    }
+    for (double supported : {0.5, 1., 2., 4., 8., 16., 32.}) {
+        if (mode == supported) {
+            strcpy(call, argv[first]);
+            return genn_opera(mode, offline);
+        }
+    }
+    return 1;
+}
 
 static void
 terminate(int num)
 {
     running=false;
-	fprintf(stderr,"Caught signal - Terminating %x\n",num);
    
 }
 
 //*******************
-void genn_opera(float mode)
+int genn_opera(double mode, bool offline)
 //*******************
 {
-   printf("\nGenerate Op%.1f Callsign = %s\n",mode,call);
+   if (!offline) printf("\nGenerate Op%.1f Callsign = %s\n",mode,call);
 
    generate_call(call, call_coded);
    if (DEBUG) 
@@ -174,8 +158,18 @@ void genn_opera(float mode)
 	  print_short_int("symbol_interleaving =", symbol_interleaving, 119);
    
    ManchesterEncode(symbol_interleaving, symbol);
+   // 离线输出和发送共用同一帧和每个符号的采样数。
+   const int perSymbol = lround(0.256 * mode * SR);
+   const int length = sizeof(symbol) / sizeof(symbol[0]);
+   if (offline) {
+       printf("{\"sample_rate\":%d,\"samples_per_symbol\":%d,\"symbols\":[", SR, perSymbol);
+       for (int i = 0; i < length; ++i)
+           printf("%s%d", i ? "," : "", symbol[i]);
+       puts("]}");
+       return fflush(stdout) || ferror(stdout);
+   }
    
-   for (int i = 0; i < 64; i++) {
+   for (int i : {SIGINT, SIGTERM, SIGHUP}) {
         struct sigaction sa;
 
         std::memset(&sa, 0, sizeof(sa));
@@ -183,7 +177,7 @@ void genn_opera(float mode)
         sigaction(i, &sa, NULL);
     }
 
-   encodepitx(symbol,239,mode);
+   return encodepitx(symbol, length, perSymbol);
 
 } // genn_opera
 
@@ -407,7 +401,7 @@ void ManchesterEncode(short int *symbol_interleaving, short int *symbol)
 //**********************************************************************
 { // manchester codification : |11| + |238 bits| - |1 bit|  modified by 7L1RLL 11/07/2015
 	int idx = 0;  
-	int i = 0, j = 0; 
+        int i = 0;
 
 	symbol[0] = 1;
 	for (i = 0; i < 119; i++)
@@ -456,30 +450,29 @@ void print_short_int(const char *caption, short int *code, int length)
 } // end fo print_short_int
 
 
-void encodepitx(short int *code, int length,float Nop)
+int encodepitx(short int *code, int length, int perSymbol)
 {
     
     /*and each of the
 239 symbols are transmitted by keying the transmitter as CW on and off with a symbol
 rate of 0.256*n s/symbol, where n is the integer of operation mode OPn that corresponds
 with the Opera frequency recommendation: */
-	int SR=1e4/((0.256*Nop));
 	fprintf(stderr,"SR=%d\n",SR);	
 	int FifoSize=512;
 	ambasesender *amtest = NewAmSender(Frequency,SR,14,FifoSize); 
 	int count=0;   
 	float chunk[FifoSize];
-	for (int i = 0; (i < length-1)&&(running==true); )
+	for (int i = 0; i < length && running && amtest->ok(); )
 	{
 			// Fill a chunk and hand it over; SetAmSamples() paces at SR,
 			// which replaces the DMA ring the BCM2835 path used and works
 			// on both backends.
 			int n=0;
-			while(n<FifoSize && i<length-1)
+			while(n<FifoSize && i<length)
 			{
-					chunk[n++]=(i==-1)?1.0f:(float)code[i];
+					chunk[n++]=(float)code[i];
 					count++;
-					if(count>1e4) 
+					if(count==perSymbol)
 					{
 						count=0;
 						i++;
@@ -488,7 +481,7 @@ with the Opera frequency recommendation: */
 			if(n>0)
 				amtest->SetAmSamples(chunk,n);
 	}
-	delete amtest;
+	return finish_sender(amtest);
  
 }
 
