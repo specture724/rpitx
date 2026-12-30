@@ -133,19 +133,18 @@ rewritten in C and checked bit-identical against the original assembly over
 2000 packets of varied payloads, so the outer coding is unchanged - the
 assembly only existed to hit 15 us/packet on a 700 MHz Pi 1.
 
-The modulator streams the carrier itself rather than a sample stream. The
-BCM2835 path clocks a serialiser at carrier*phases and rotates a repeating
-pattern to step the phase; on the RP1 the PIO clock divider has only 8
-fractional bits, and that error is multiplied by the harmonic, so the
-serialiser runs at a fixed division of the 200 MHz PIO clock and the
-carrier comes from a 32-bit phase accumulator. Frequency is then exact to
-~0.02 Hz and phase steps stay exact for any number of phases.
+BCM2835 clocks a serialiser at carrier times phase count and rotates a
+repeating pattern. The RP1 phase sender uses GPIO4 and selects a waveform
+program when the carrier and symbol timing fit the 200 MHz PIO clock.
+For example, at 45 MHz and 500 kSym/s the third harmonic of 15 MHz uses
+eight QPSK symbols per word. Each symbol repeats a 40-clock pattern ten
+times. This mode uses 4 KiB segments and a 64 KiB DMA ring.
 
-The serializer uses dividers 3, 2.5 or 2, retaining at least four bits per
-fundamental cycle and symbol. The ceiling is 25 MHz. UHF uses an odd
-harmonic. DVB-S and DVB-S2 share the same TX0 queue. A 4 MiB ring feeds
-256 KiB segments through the RP1 DMA controller. A late producer gets a
-write error. Closing a stream drains the submitted data.
+Other combinations use a 32-bit phase accumulator with a serial divider
+of 3, 2.5 or 2, at least four bits per fundamental cycle and symbol, and
+256 KiB segments in a 4 MiB ring. The ceiling is 25 MHz. UHF uses an odd
+harmonic. Both paths drain queued samples on normal shutdown and report
+producer underruns. See CONTINUOUS.md for RF measurements and limits.
 
 On Pi 5, DVB transmission requires /dev/pio0 and /dev/rpitx-tx0.
 Install matching kernel headers and the acl package. Run
