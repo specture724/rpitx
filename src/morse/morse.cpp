@@ -1,236 +1,137 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <unistd.h>
-#include <string.h>
-#include <errno.h>
-#include <stdarg.h>
-#include <stdint.h>
-#include <math.h>
-#include <time.h>
-#include <signal.h>
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <ctype.h>
+#include <algorithm>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
 #include <librpitx/librpitx.h>
+#include "../finish_sender.h"
 
-#define MORSECODES 37
+static volatile sig_atomic_t interrupted = 0;
 
-typedef struct morse_code
+static void request_stop(int sig)
 {
-	uint8_t ch;
-	const char dits[8];
-} Morsecode;
-
-const Morsecode code_table[]  =
-{
-	{' ', "    "}, // space, 4 dits
-	{'0', "-----  "},
-	{'1', ".----  "},
-	{'2', "..---  "},
-	{'3', "...--  "},
-	{'4', "....-  "},
-	{'5', ".....  "},
-	{'6', "-....  "},
-	{'7', "--...  "},
-	{'8', "---..  "},
-	{'9', "----.  "},
-	{'A', ".-  "},
-	{'B', "-...  "},
-	{'C', "-.-.  "},
-	{'D', "-..  "},
-	{'E', ".  "},
-	{'F', "..-.  "},
-	{'G', "--.  "},
-	{'H', "....  "},
-	{'I', "..  "},
-	{'J', ".---  "},
-	{'K', "-.-  "},
-	{'L', ".-..  "},
-	{'M', "--  "},
-	{'N', "-.  "},
-	{'O', "---  "},
-	{'P', ".--.  "},
-	{'Q', "--.-  "},
-	{'R', ".-.  "},
-	{'S', "...  "},
-	{'T', "-  "},
-	{'U', "..-  "},
-	{'V', "...-  "},
-	{'W', ".--  "},
-	{'X', "-..-  "},
-	{'Y', "-.--  "},
-	{'Z', "--..  "}
-};
-
-/*
-void SimpleTestOOK(uint64_t Freq)
-{
-
-	int SR = 10; //10 HZ
-	int FifoSize = 21; //24
-	ookburst ook(Freq, SR, 14, FifoSize,100);
-
-	unsigned char TabSymbol[FifoSize] = {0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0};
-
-	ook.SetSymbols(TabSymbol, FifoSize);
+	interrupted = sig;
 }
-*/
 
-/**
-    Transmits CW OOK data at given rate and frequency.
- */
-void Send_CW_OOK(const float freq, const float symbolrate, const char * cw)
+static const char *morse_code(unsigned char ch)
 {
-	//SR = 4, upsample = 200 gives ~5 WPM with dit of 265ms
-	//float Freq = 433000000;
-	//int FifoSize = 21; //24
-	//float symbolrate = 4; //10 HZ
-	float upsample = 125.0;
-	int FifoSize = strlen((char*)cw) - 1;
-	ookbasesender *ook = NewOokBurst(freq, symbolrate, 14, FifoSize, upsample);
+	static const char *const letters[] = {
+		".-", "-...", "-.-.", "-..", ".", "..-.", "--.", "....", "..",
+		".---", "-.-", ".-..", "--", "-.", "---", ".--.", "--.-", ".-.",
+		"...", "-", "..-", "...-", ".--", "-..-", "-.--", "--.."
+	};
+	static const char *const digits[] = {
+		"-----", ".----", "..---", "...--", "....-", ".....", "-....",
+		"--...", "---..", "----."
+	};
+	if (ch >= '0' && ch <= '9') return digits[ch - '0'];
+	if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+	return ch >= 'A' && ch <= 'Z' ? letters[ch - 'A'] : nullptr;
+}
 
-	unsigned char TabSymbol[FifoSize]; // = {0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0};
-	for (int i = 0; i <= FifoSize; i++)
+static bool encode(const char *msg, std::vector<unsigned char> &units)
+{
+	// 连续空格只分隔一次，末尾补足一个词间隔，PARIS 共 50 个单位。
+	unsigned gap = 0;
+	for (; *msg; ++msg)
 	{
-		TabSymbol[i] = (cw[i] == '0') ? 0 : 1;
-		//printf("%d",TabSymbol[i]);
+		if (*msg == ' ')
+		{
+			if (!units.empty()) gap = 7;
+			continue;
+		}
+		const char *code = morse_code(*msg);
+		if (!code) return false;
+		units.insert(units.end(), gap, 0);
+		for (; *code; ++code)
+		{
+			units.insert(units.end(), *code == '.' ? 1 : 3, 1);
+			if (code[1]) units.push_back(0);
+		}
+		gap = 3;
 	}
-	ook->SetSymbols(TabSymbol, FifoSize);
-	delete ook;
+	if (units.empty()) return false;
+	units.insert(units.end(), 7, 0);
+	return true;
 }
 
-/**
-    Converts morse character to CW OOK binary and sends to transmit.
- */
-void morse_to_cw(const char * dits)
+static double number(const char *arg)
 {
-	char cw[23];// = "mmmmmmmmmmmmmmmmmmmmmmm";
-	int dits_len = strlen(dits);
-	int a = 0;
-	for (int i = 0; i < dits_len; i++)
+	char *end;
+	double value = strtod(arg, &end);
+	return *end ? 0 : value;
+}
+
+int main(int argc, char **argv)
+{
+	const bool offline = argc > 1 && !strcmp(argv[1], "-S");
+	if (argc != 4 + offline)
 	{
-		if (dits[i] == '.')
-		{
-			cw[a++] = '1';
-			cw[a++] = '0';
-		}
-		else if (dits[i] == '-')		
-		{
-			cw[a++] = '1';
-			cw[a++] = '1';
-			cw[a++] = '1';
-			cw[a++] = '0';
-		}
-		else if (dits[i] == ' ')
-		{
-			cw[a++] = '0';
-		}
+		fprintf(stderr, "usage: %s [-S] frequency_Hz WPM \"message\"\n"
+		        "  -S  write raw 0/1 bytes to stdout and timing JSON to stderr\n", argv[0]);
+		return 1;
 	}
-	cw[a] = '\0';
-
-	//printf("%s\n", cw);
-//	Send_CW_OOK(433000000, cw);
-}
-
-void morse_to_cw(const char * dits, char * cw)
-{
-	//char cw[23];// = "mmmmmmmmmmmmmmmmmmmmmmm";
-	int dits_len = strlen(dits);
-	int a = 0;
-	for (int i = 0; i < dits_len; i++)
+	const double freq = number(argv[1 + offline]);
+	const double wpm = number(argv[2 + offline]);
+	std::vector<unsigned char> units;
+	if (!(freq >= 1 && freq <= 1.6e9 && wpm >= 1 && wpm <= 1000) ||
+	    !encode(argv[3 + offline], units))
 	{
-		if (dits[i] == '.')
-		{
-			cw[a++] = '1';
-			cw[a++] = '0';
-		}
-		else if (dits[i] == '-')		
-		{
-			cw[a++] = '1';
-			cw[a++] = '1';
-			cw[a++] = '1';
-			cw[a++] = '0';
-		}
-		else if (dits[i] == ' ')
-		{
-			cw[a++] = '0';
-		}
+		fprintf(stderr, "Expected 1..1600000000 Hz, 1..1000 WPM and letters or digits separated by spaces\n");
+		return 1;
 	}
-	cw[a] = '\0';
 
-	//printf("%s\n", cw);
-	//Send_CW_OOK(cw);
-}
+	// Pi 4 的 PCM 频率取整，1200 倍采样使千分之一 WPM 对应 1 Hz。
+	// Pi 5 直接按符号率计时。两者每个单位均为 1.2/WPM 秒。
+	const unsigned upsample = 1200;
+	float rate = wpm / 1.2;
+	// 避免浮点舍入让整赫兹的目标频率在截断后少 1 Hz。
+	if (rate * upsample < std::round(wpm * 1000))
+		rate = std::nextafter(rate, HUGE_VALF);
 
-/**
-    Goes through message converting characters to morse and sends to 
-	transmit one at a time.
- */
-void text_to_morse(const char * txt)
-{
-	//const char *test_msg = "TEST MESSAGEZ1";
-	int txt_len = strlen(txt);
-	for (int i = 0; i < txt_len; i++)
+	// 两种后端都会阻塞并在每批结束时关断载波，只在静音处切分。
+	// 最长的划加一个静音需要四个单位，限制批长也限制了 DMA 内存。
+	const unsigned capacity = std::max(4u, std::min(24u, unsigned(rate)));
+	struct sigaction action = {};
+	action.sa_handler = request_stop;
+	sigemptyset(&action.sa_mask);
+	if (sigaction(SIGINT, &action, nullptr) || sigaction(SIGTERM, &action, nullptr))
+		return 1;
+
+	ookbasesender *sender = nullptr;
+	if (offline)
+		fprintf(stderr, "{\"rate\":%.9g,\"upsample\":%u,\"capacity\":%u}\n",
+		        rate, upsample, capacity);
+	else
+		sender = NewOokBurst(freq, rate, 14, capacity, upsample);
+
+	int status = 0;
+	for (size_t start = 0; start < units.size() && !interrupted; )
 	{
-		char tch = toupper(txt[i]);
-		for (int j = 0; j < MORSECODES; j++)
+		size_t end = std::min(start + capacity, units.size());
+		while (units[end - 1]) --end;
+		if (offline)
 		{
-			if (code_table[j].ch == tch)
+			if (fwrite(units.data() + start, 1, end - start, stdout) != end - start)
 			{
-				char * dits = (char*)code_table[j].dits;
-				printf("%s", dits);
-				morse_to_cw(dits);
+				status = 1;
+				break;
 			}
 		}
-	}
-}
-
-char * text_to_morse(const char txt)
-{
-	char tch = toupper(txt);
-	for (int j = 0; j < MORSECODES; j++)
-	{
-		if (code_table[j].ch == tch)
+		else
 		{
-			char * dits = (char*)code_table[j].dits;
-			//printf("%s", dits);
-			//morse_to_cw(dits);
-			return dits;
+			if (!sender->ok()) break;
+			sender->SetSymbols(units.data() + start, end - start);
 		}
+		start = end;
 	}
-	return 0;
-}
-
-int main(int argc, char * argv[])
-{
-	const char * msg = "TEST MESSAGEZ1 MSG2 MSG3 MSG0 MSG9";
-	float freq = 433000000;
-	float wpm = 5;
-	//KN4SWZ
-	//text_to_morse(test_msg);
-	//usage: ./morse freq(Hz) rate(Hz) msg
-
-	if (argc < 4)
+	if (offline)
 	{
-		printf("usage: ./morse freq(Hz) rate(dits) MSG(\"quoted\")\n");
-		exit(0);
+		if (fflush(stdout)) status = 1;
 	}
-
-	freq = atof(argv[1]);
-	wpm = atof(argv[2]);
-	msg = argv[3];
-	printf("msg: %s\n", msg);
-	char * dits;
-	char cw[23];
-	float symbol_rate = wpm/1.25;
-
-	for (int i = 0; i < strlen(msg); i++)
-	{
-		dits = text_to_morse(msg[i]);
-		morse_to_cw(dits, cw);
-		printf("msg[%02d]: %c\tmorse[%s]\tcw[%s]\n", i, toupper(msg[i]), dits, cw);
-		Send_CW_OOK(freq, symbol_rate, cw);
-	}
+	else
+		status = finish_sender(sender);
+	return interrupted ? 128 + interrupted : status;
 }
