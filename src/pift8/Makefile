@@ -1,15 +1,9 @@
-CXXFLAGS ?= -std=c++14 -I.
-LDFLAGS = -lm
+.PHONY: pift8 run_tests test clean
+pift8:
+	$(MAKE) -C .. ../pift8
+	install -m 755 ../../pift8 ./pift8
 
-pift8: pift8.o 
-	$(CXX) $(LDFLAGS) -o $@ $^ -lrpitx -lft8
-
-.PHONY: run_tests
-
-run_tests: test
-	@./test
-
-test:  test.o
-	$(CXX) $(LDFLAGS) -o $@ $^ -lft8
+run_tests test: pift8
+	python3 check_ft8.py ./pift8
 clean :
-	rm pift8
+	rm -f pift8

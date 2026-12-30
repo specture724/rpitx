@@ -2,6 +2,9 @@
 #include <cstring>
 #include <cstdio>
 #include <cmath>
+#include <cctype>
+#include <regex>
+#include <sstream>
 #include <signal.h>
 #include <unistd.h>
 
@@ -11,16 +14,18 @@
 #include "ft8_lib/ft8/constants.h"
 
 #include <librpitx/librpitx.h>
+#include "../finish_sender.h"
 
-bool running=true;
+volatile sig_atomic_t running=1;
 
 #define PROGRAM_VERSION "0.1"
 
 void usage() {
     fprintf(stderr,\
 "\npift8 -%s\n\
-Usage:\npift8  [-m Message][-f Frequency][-p ppm][-o offset][-s slot][-r] [-h] \n\
--m message to transmit (13 caracters)\n\
+Usage:\npift8  [-m Message][-f Frequency][-p ppm][-o offset][-s slot][-r] [-S] [-h] \n\
+-m basic callsign exchange, hex telemetry or free text (up to 13 characters)\n\
+-S print symbols only and exit without radio access\n\
 -f float      frequency carrier Hz(50 kHz to 1500 MHz),\n\
 -p set clock ppm instead of ntp adjust\n\
 -o set frequency offset(0-2500Hz) default:1240\n\
@@ -37,7 +42,6 @@ static void
 terminate(int num)
 {
     running=false;
-	fprintf(stderr,"Caught signal - Terminating\n");
    
 }
 
@@ -55,22 +59,94 @@ void wait_every(
   //usleep(400000); // wait another second
 }
 
+static bool pack_message(const char *input, uint8_t *packed) {
+    std::istringstream words(input);
+    std::string msg, word;
+    while (words >> word) {
+        if (!msg.empty()) msg += ' ';
+        for (unsigned char c : word) msg += std::toupper(c);
+    }
+    if (msg.empty()) return false;
+
+    // 库会把无法识别的消息截成自由文本，先检查返回的消息类型。
+    if (ft8::pack77(msg.c_str(), packed) < 0) return false;
+    if (((packed[9] >> 3) & 7) == 1) {
+        auto first = msg.find(' ');
+        auto second = msg.find(' ', first + 1);
+        if (second == std::string::npos) return true;
+        std::string field = msg.substr(second + 1);
+        if (field == "RRR" || field == "73") return true;
+
+        // WSJT-X 优先把 RR73 当作网格。R 加空格表示确认网格。
+        unsigned value;
+        if (std::regex_match(field, std::regex("(R )?[A-R]{2}[0-9]{2}"))) {
+            bool ack = field.size() == 6;
+            if (ack) field.erase(0, 2);
+            value = ((field[0] - 'A') * 18 + field[1] - 'A') * 100
+                    + std::stoi(field.substr(2));
+            if (ack) value |= 0x8000;
+        } else if (std::regex_match(field, std::regex("R?[+-][0-9]{2}"))) {
+            bool ack = field[0] == 'R';
+            int db = std::stoi(field.substr(ack ? 1 : 0));
+            if (db < -50 || db > 50) return false;
+            // -50 至 -31 使用扩展报告编号，避免与结束语重叠。
+            value = 32400 + 35 + db + (db < -30 ? 101 : 0);
+            if (ack) value |= 0x8000;
+        } else {
+            return false;
+        }
+        // 只替换两个呼号之后的确认位和 15 位网格或报告。
+        packed[7] = (packed[7] & 0xc0) | (value >> 10);
+        packed[8] = value >> 2;
+        packed[9] = (value << 6) | (packed[9] & 0x38);
+        return true;
+    }
+
+    // 纯十六进制按遥测处理。自由文本右对齐，前导空格的值为零。
+    const char *hex = "0123456789ABCDEF";
+    bool telemetry = msg.find_first_not_of(hex) == std::string::npos;
+    if (msg.size() > (telemetry ? 18u : 13u)) return false;
+    const char *alphabet = telemetry ? hex : " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+-./?";
+    unsigned base = strlen(alphabet);
+    memset(packed, 0, ft8::K_BYTES);
+    for (char c : msg) {
+        const char *digit = strchr(alphabet, c);
+        if (!digit) return false;
+        // 71 位数左对齐到九个字节，最低位留给消息类型。
+        unsigned carry = 2 * (digit - alphabet);
+        for (int i = 8; i >= 0; --i) {
+            carry += packed[i] * base;
+            packed[i] = carry & 255;
+            carry >>= 8;
+        }
+        if (carry) return false;
+    }
+    if (telemetry) {
+        packed[8] |= 1;
+        packed[9] = 0x40; // n3 = 5
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     
    
     int a;
 	int anyargs = 0;
 
-    float frequency=14.07e6;
-    float ppm=1000;
+    double frequency=14.07e6;
+    float ppm=0;
+    bool ppm_set=false;
+    char *end;
     const char *message="CQ";
     bool repeat=false;
+    bool symbols_only=false;
     int slot=0;
     float offset=1240;
     float RampRatio=0;
     while(1)
 	{
-		a = getopt(argc, argv, "m:f:p:hro:s:e:");
+		a = getopt(argc, argv, "m:f:p:hrSo:s:e:");
 	
 		if(a == -1) 
 		{
@@ -82,17 +158,23 @@ int main(int argc, char **argv) {
 		switch(a)
 		{
 
+        case 'S':
+            symbols_only = true;
+            break;
         case 'm': // message
 			message = optarg;
             fprintf(stderr,"Message %s\n ",message);
 			break;
 		    
 		case 'f': // Frequency
-			frequency = atof(optarg);
+			frequency = strtod(optarg, &end);
+			if (end == optarg || *end) return 1;
 			break;
 		
 		case 'p': //ppm
-			ppm=atof(optarg);
+			ppm=strtof(optarg, &end);
+			if (end == optarg || *end || !(std::fabs(ppm) <= 500000)) return 1;
+			ppm_set = true;
 			break;	
 		case 'h': // help
 			usage();
@@ -102,14 +184,17 @@ int main(int argc, char **argv) {
 			repeat=true;
 			break;
         case 's': // time slot
-			slot=atoi(optarg);
+			if (strlen(optarg) != 1 || *optarg < '0' || *optarg > '2') return 1;
+			slot=*optarg - '0';
             fprintf(stderr,"slot=%d\n",slot);
 			break;
         case 'o': // frequency offset
-			offset=atof(optarg);
+			offset=strtof(optarg, &end);
+			if (end == optarg || *end) return 1;
 			break;
         case 'e': // Ramp Ratio (0..1)
-			RampRatio=atof(optarg);
+			RampRatio=strtof(optarg, &end);
+			if (end == optarg || *end || !(RampRatio >= 0 && RampRatio <= 1)) return 1;
 			break;            
 		case -1:
         	break;
@@ -133,13 +218,11 @@ int main(int argc, char **argv) {
 		}/* end switch a */
 	}/* end while getopt() */
     
-    // First, pack the text data into binary message
-    uint8_t packed[ft8::K_BYTES];
-    //int rc = packmsg(message, packed);
-    int rc = ft8::pack77(message, packed);
-    if (rc < 0) {
-        printf("Cannot parse message!\n");
-        printf("RC = %d\n", rc);
+    if (!(frequency >= 1 && frequency + offset <= 1.6e9 && offset >= 0 &&
+          offset <= 2500 && slot >= 0 && slot <= 2)) return 1;
+    uint8_t packed[ft8::K_BYTES] = {};
+    if (!pack_message(message, packed)) {
+        fprintf(stderr, "Cannot parse message!\n");
         return -2;
     }
 
@@ -149,9 +232,8 @@ int main(int argc, char **argv) {
     }
     printf("\n");
 
-    // Second, encode the binary message as a sequence of FSK tones
-    uint8_t tones[ft8::NN];          // FT8_NN = 79, lack of better name at the moment
-    //genft8(packed, 0, tones);
+    // 离线输出和发射共用同一组符号。
+    uint8_t tones[ft8::NN];
     ft8::genft8(packed, tones);
 
     printf("FSK tones: ");
@@ -160,7 +242,10 @@ int main(int argc, char **argv) {
     }
     printf("\n");
 
-    for (int i = 0; i < 64; i++) {
+    // 离线检查到此结束，不初始化发射器。
+    if (symbols_only) return 0;
+
+    for (int i : {SIGINT, SIGTERM, SIGHUP}) {
         struct sigaction sa;
 
         memset(&sa, 0, sizeof(sa));
@@ -175,25 +260,15 @@ int main(int argc, char **argv) {
     dbg_setlevel(1);
 
     fskbasesender *fsk = NewFskBurst(frequency+offset, 6.25, Deviation, 14, FifoSize,Upsample,RampRatio);
-    if(ppm!=1000)
+    if (!fsk->ok()) return finish_sender(fsk);
+    if(ppm_set)
     {	//ppm is set else use ntp
 			fsk->Setppm(ppm);
-            fsk->SetCenterFrequency(frequency,50);            
+            fsk->SetCenterFrequency(frequency + offset,50);
     }    
 	//padgpio pad;
 	//pad.setlevel(7);// Set max power
 
-	unsigned char Symbols[FifoSize];
-    
-    for(size_t i=0;(i<ft8::NN)&&running;i++)
-    {
-		//for(int j=0;j<Upsample;j++)
-             Symbols[i]=tones[i];
-        
-           
-		
-	    //fprintf(stderr,"Freq %f\n",Symbols[i]);
-    }
     fprintf(stderr,"Wait next slot\n");
     if(slot<2)
         wait_every(30,slot*15);
@@ -201,10 +276,10 @@ int main(int argc, char **argv) {
         wait_every(15,0);
     do
     {
-        if(!running) exit(0);
+        if(!running) break;
         fprintf(stderr,"Tx!\n");
-        fsk->SetSymbols(Symbols, (ft8::NN));
-        fsk->stop();
+        fsk->SetSymbols(tones, ft8::NN);
+        if (!fsk->ok()) break;
         fprintf(stderr,"End of Tx\n");
         if(repeat)
         {
@@ -215,4 +290,5 @@ int main(int argc, char **argv) {
               wait_every(15,0);
         }    
     }  while(repeat&&running);  
+    return finish_sender(fsk);
 }
