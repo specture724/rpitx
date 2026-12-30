@@ -45,13 +45,11 @@ int open_control_pipe(char *filename) {
 	int fd = open(filename, O_RDONLY | O_NONBLOCK);
     if(fd == -1) return -1;
 
-	int flags;
-	flags = fcntl(fd, F_GETFL, 0);
-	flags |= O_NONBLOCK;
-	if( fcntl(fd, F_SETFL, flags) == -1 ) return -1;
-
 	f_ctl = fdopen(fd, "r");
-	if(f_ctl == NULL) return -1;
+	if(f_ctl == NULL) {
+		close(fd);
+		return -1;
+	}
 
 	return 0;
 }
@@ -64,6 +62,8 @@ int open_control_pipe(char *filename) {
 int poll_control_pipe() {
 	static char buf[CTL_BUFFER_SIZE];
 
+    // 写入端退出会留下 EOF 标记，下一次轮询时允许新的写入端连接。
+    clearerr(f_ctl);
     char *res = fgets(buf, CTL_BUFFER_SIZE, f_ctl);
     if(res == NULL) return -1;
     if(strlen(res) > 3 && res[2] == ' ') {
@@ -97,6 +97,8 @@ int poll_control_pipe() {
  * Closes the control pipe.
  */
 int close_control_pipe() {
-    if(f_ctl) return fclose(f_ctl);
-    else return 0;
+    if(!f_ctl) return 0;
+    int status = fclose(f_ctl);
+    f_ctl = NULL;
+    return status;
 }

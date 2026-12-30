@@ -113,6 +113,7 @@ extern "C"
 }
 
 #include <librpitx/librpitx.h>
+#include "../finish_sender.h"
 
 fmbasesender *fmmod;
 // The deviation specifies how wide the signal is. 
@@ -122,16 +123,8 @@ fmbasesender *fmmod;
 //FOR NBFM
 //#define DEVIATION        2500 
 
-static void
-terminate(int num)
-{
-    delete fmmod;
-    fm_mpx_close();
-    close_control_pipe();
-
-    
-    exit(num);
-}
+static volatile sig_atomic_t running = 1;
+static void terminate(int) { running = 0; }
 
 static void
 fatal(char *fmt, ...)
@@ -141,7 +134,7 @@ fatal(char *fmt, ...)
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
-    terminate(0);
+    exit(1);
 }
 
 
@@ -154,7 +147,7 @@ fatal(char *fmt, ...)
 int tx(uint32_t carrier_freq, char *audio_file, uint16_t pi, char *ps, char *rt, float ppm, char *control_pipe) {
     // Catch all signals possible - it is vital we kill the DMA engine
     // on process exit!
-    for (int i = 0; i < 64; i++) {
+    for (int i : {SIGINT, SIGTERM, SIGHUP, SIGPIPE}) {
         struct sigaction sa;
 
         memset(&sa, 0, sizeof(sa));
@@ -196,23 +189,24 @@ int tx(uint32_t carrier_freq, char *audio_file, uint16_t pi, char *ps, char *rt,
             printf("Reading control commands on %s.\n", control_pipe);
         } else {
             printf("Failed to open control pipe: %s.\n", control_pipe);
-            control_pipe = NULL;
+            return 1;
         }
     }
     
     
+    if (!running) return 1;
+    // 根据实测音频时长误差校正复合信号的播放速率。
+    const uint32_t rate = lround(228000 * (1.0 + ppm * 1e-6));
+    fmmod = NewFmSender(carrier_freq, rate, 14, DATA_SIZE * 2);
+    if (!fmmod || !fmmod->ok()) return 1;
     printf("Starting to transmit on %3.1f MHz.\n", carrier_freq/1e6);
 
 	
-    float deviation_scale_factor;
-    //if( divider ) // PLL modulation
-    {   // note samples are [-10:10]
-        deviation_scale_factor=  0.1 * (DEVIATION ) ; // todo PPM
-    }
+    const float deviation_scale_factor = 0.1f * DEVIATION;
     
 
 
-    for (;;) 
+    while (running && fmmod->ok())
 	{
         // Default (varying) PS
         if(varying_ps) {
@@ -232,9 +226,7 @@ int tx(uint32_t carrier_freq, char *audio_file, uint16_t pi, char *ps, char *rt,
             varying_ps = 0;
         }
         
-			if( fm_mpx_get_samples(data) < 0 ) {
-                    terminate(0);
-                }
+            if (fm_mpx_get_samples(data) < 0) return 1;
                 data_len = DATA_SIZE;
 				for(int i=0;i< data_len;i++)
 			{
@@ -273,12 +265,16 @@ int main(int argc, char **argv) {
             audio_file = param;
         } else if(strcmp("-freq", arg)==0 && param != NULL) {
             i++;
-            carrier_freq = 1e6 * atof(param);
-            //if(carrier_freq < 76e6 || carrier_freq > 108e6)
-              //  fatal("Incorrect frequency specification. Must be in megahertz, of the form 107.9, between 76 and 108.\n");
+            char *end;
+            double hz = 1e6 * strtod(param, &end);
+            if (*end || !(hz >= 1 && hz <= 1.6e9)) return 1;
+            carrier_freq = llround(hz);
         } else if(strcmp("-pi", arg)==0 && param != NULL) {
             i++;
-            pi = (uint16_t) strtol(param, NULL, 16);
+            char *end;
+            long id = strtol(param, &end, 16);
+            if (param == end || *end || id < 0 || id > 65535) return 1;
+            pi = id;
         } else if(strcmp("-ps", arg)==0 && param != NULL) {
             i++;
             ps = param;
@@ -287,7 +283,9 @@ int main(int argc, char **argv) {
             rt = param;
         } else if(strcmp("-ppm", arg)==0 && param != NULL) {
             i++;
-            ppm = atof(param);
+            char *end;
+            ppm = strtof(param, &end);
+            if (param == end || *end || !(fabs(ppm) <= 500000)) return 1;
         } else if(strcmp("-ctl", arg)==0 && param != NULL) {
             i++;
             control_pipe = param;
@@ -298,9 +296,7 @@ int main(int argc, char **argv) {
             "                  [-ps ps_text] [-rt rt_text] [-ctl control_pipe]\n", arg);
         }
     }
-	int FifoSize=DATA_SIZE*2;
-    fmmod=NewFmSender(carrier_freq,228000,14,FifoSize);
-    int errcode = tx(carrier_freq,  audio_file, pi, ps, rt, ppm, control_pipe);
-    
-    terminate(errcode);
+    int errcode = tx(carrier_freq, audio_file, pi, ps, rt, ppm, control_pipe);
+    if (fmmod) errcode |= finish_sender(fmmod);
+    return errcode | fm_mpx_close() | close_control_pipe();
 }

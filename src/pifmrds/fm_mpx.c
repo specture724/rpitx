@@ -27,6 +27,7 @@
 #include <sndfile.h>
 #include <stdlib.h>
 #include <strings.h>
+#include <string.h>
 #include <math.h>
 
 #include "rds.h"
@@ -85,10 +86,10 @@ int fm_mpx_open(char *filename, size_t len) {
 
     if(filename != NULL) {
         // Open the input file
-        SF_INFO sfinfo;
+        SF_INFO sfinfo = {0};
  
         // stdin or file on the filesystem?
-        if(filename[0] == '-') {
+        if(strcmp(filename, "-") == 0) {
             if(! (inf = sf_open_fd(fileno(stdin), SFM_READ, &sfinfo, 0))) {
                 fprintf(stderr, "Error: could not open stdin for audio input.\n") ;
                 return -1;
@@ -105,6 +106,11 @@ int fm_mpx_open(char *filename, size_t len) {
         }
             
         int in_samplerate = sfinfo.samplerate;
+        if (sfinfo.channels < 1 || sfinfo.channels > 2 || in_samplerate < 1 ||
+            in_samplerate > 228000 || (sfinfo.seekable && !sfinfo.frames)) {
+            fprintf(stderr, "Expected nonempty mono or stereo audio at up to 228000 Hz\n");
+            return -1;
+        }
         downsample_factor = 228000. / in_samplerate;
     
         printf("Input: %d Hz, upsampling factor: %.2f\n", in_samplerate, downsample_factor);
@@ -152,7 +158,7 @@ int fm_mpx_open(char *filename, size_t len) {
             firpreemph=y;                   // y could be replaced by firpreemph but this
                                             // matches the example in the reference material
 
-            window = (.54 - .46 * cos(2*PI * (mi) / (double) FIR_TAPS*FIR_PHASES )) ; // Hamming window
+            window = .54 - .46 * cos(2 * PI * (mi - 1) / (FIR_TAPS * FIR_PHASES - 1));
             low_pass_fir[j][i] = firpreemph * window * gain ; 
           }
         }
@@ -197,8 +203,8 @@ int fm_mpx_get_samples(float *mpx_buffer) {
             
             if(audio_len <= channels ) {
                 for(int j=0; j<2; j++) { // one retry
-                    audio_len = sf_read_float(inf, audio_buffer, length);
-                    if (audio_len < 0) {
+                    audio_len = sf_readf_float(inf, audio_buffer, length) * channels;
+                    if (audio_len < 0 || sf_error(inf)) {
                         fprintf(stderr, "Error reading audio\n");
                         return -1;
                     }
@@ -211,6 +217,7 @@ int fm_mpx_get_samples(float *mpx_buffer) {
                         break;
                     }
                 }
+                if (!audio_len) return -1;
                 audio_index = 0;
             } else {
                 audio_index += channels;
@@ -325,11 +332,9 @@ int fm_mpx_get_samples(float *mpx_buffer) {
 
 
 int fm_mpx_close() {
-    if(sf_close(inf) ) {
-        fprintf(stderr, "Error closing audio file");
-    }
-    
-    if(audio_buffer != NULL) free(audio_buffer);
-    
-    return 0;
+    int result = inf && sf_close(inf);
+    inf = NULL;
+    free(audio_buffer);
+    audio_buffer = NULL;
+    return result;
 }

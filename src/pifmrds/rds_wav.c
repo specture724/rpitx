@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <sndfile.h>
+#include <sys/stat.h>
 #include <string.h>
 
 #include "rds.h"
@@ -49,6 +50,9 @@ int main(int argc, char **argv) {
     
     char *in_file = argv[1];
     if(strcmp("NONE", argv[1]) == 0) in_file = NULL;
+    struct stat input, output;
+    if (in_file && !stat(in_file, &input) && !stat(argv[2], &output) &&
+        input.st_dev == output.st_dev && input.st_ino == output.st_ino) return 1;
     
     if(fm_mpx_open(in_file, LENGTH) != 0) {
         printf("Could not setup FM mulitplex generator.\n");
@@ -77,8 +81,9 @@ int main(int argc, char **argv) {
 
     float mpx_buffer[LENGTH];
 
+    int status = 0;
     for(int j=0; j<40; j++) {
-        if( fm_mpx_get_samples(mpx_buffer) < 0 ) break;
+        if( fm_mpx_get_samples(mpx_buffer) < 0 ) { status = 1; break; }
         
         // scale samples
         for(int i=0; i<LENGTH; i++) {
@@ -92,10 +97,9 @@ int main(int argc, char **argv) {
     }
     
     if(sf_close(outf) ) {
-        fprintf(stderr, "Error: closing file %s.\n", argv[1]);
+        fprintf(stderr, "Error: closing file %s.\n", argv[2]);
+        status = 1;
     }
     
-    fm_mpx_close();
-
-    return EXIT_SUCCESS;
+    return status | fm_mpx_close();
 }

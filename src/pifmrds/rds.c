@@ -32,8 +32,8 @@
 struct {
     uint16_t pi;
     int ta;
-    char ps[PS_LENGTH];
-    char rt[RT_LENGTH];
+    unsigned char ps[PS_LENGTH];
+    unsigned char rt[RT_LENGTH];
 } rds_params = { 0 };
 /* Here, the first member of the struct must be a scalar to avoid a
    warning on -Wmissing-braces with GCC < 4.8.3 
@@ -237,17 +237,13 @@ void set_rds_pi(uint16_t pi_code) {
 }
 
 void set_rds_rt(char *rt) {
-    strncpy(rds_params.rt, rt, 64);
-    for(int i=0; i<64; i++) {
-        if(rds_params.rt[i] == 0) rds_params.rt[i] = 32;
-    }
+    memset(rds_params.rt, ' ', RT_LENGTH);
+    memcpy(rds_params.rt, rt, strnlen(rt, RT_LENGTH));
 }
 
 void set_rds_ps(char *ps) {
-    strncpy(rds_params.ps, ps, 8);
-    for(int i=0; i<8; i++) {
-        if(rds_params.ps[i] == 0) rds_params.ps[i] = 32;
-    }
+    memset(rds_params.ps, ' ', PS_LENGTH);
+    memcpy(rds_params.ps, ps, strnlen(ps, PS_LENGTH));
 }
 
 void set_rds_ta(int ta) {
