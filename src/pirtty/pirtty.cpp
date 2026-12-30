@@ -1,251 +1,63 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <unistd.h>
+#include "../fm_tones.h"
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
-#include <errno.h>
-#include <stdarg.h>
-#include <stdint.h>
-#include <math.h>
-#include <time.h>
-#include <signal.h>
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <librpitx/librpitx.h>
-
-#define byte uint8_t
-
-int MARK = 2125;
-int SPACE = 1955;
-
-
-#define BAUDOT_SHIFT_LTRS 0x1f
-#define BAUDOT_SHIFT_FIGS 0x1b
-int BAUD_RATE = 22; // 45.45 baud
-
-
-char BAUDOT_FIGS[] = " \r\n1234567890-\a@!&#'()\"/:;?,.";
-char BAUDOT_LTRS[] = " \r\nQWERTYUIOPASDFGHJKLZXCVBNM";
-uint8_t baudot[] = {0x4,0x8,0x2,0x1d,0x19,0x10,0xa,0x1,0x15,0x1c,0xc,0x3,0xd,0x18,0x14,0x12,0x16,0xb,0x5,0x1a,0x1e,0x9,0x11,0x17,0xe,0xf,0x13,0x6,0x7};
-
-
-char TXTEXT[] = "THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG";
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-int FileFreqTiming;
-
-fmbasesender *fmmod;
-static double GlobalTuningFrequency=00000.0;
-int FifoSize=10000; //10ms
-double frequencyshift=20000;
-bool running=true;
-
-void playtone(double Frequency,uint32_t Timing)//Timing in 0.1us
-{
-                uint32_t SumTiming=0;
-                SumTiming+=Timing%100;
-                if(SumTiming>=100)
-                {
-                        Timing+=100;
-                        SumTiming=SumTiming-100;
-                }
-                int NbSamples=(Timing/100);
-
-                while(NbSamples>0)
-                {
-                        usleep(10);
-                        int Available=fmmod->GetBufferAvailable();
-                        if(Available>FifoSize/2)
-                        {
-                                int Index=fmmod->GetUserMemIndex();
-                                if(Available>NbSamples) Available=NbSamples;
-                                for(int j=0;j<Available;j++)
-                                {
-                                        fmmod->SetFrequencySample(Index+j,Frequency);
-                                        NbSamples--;
-
-                                }
-                        }
-                }
-}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-void rtty_txbit (bool bit)
-{
-    if(running) {
-        if (bit)
-        {
-            // MARK
-            playtone(MARK, BAUD_RATE*10000);
-        }
-        else
-        {
-            // SPACE
-            playtone(SPACE, BAUD_RATE*10000);
-        }
-    }
-
-}
-
-
-void rtty_txbyte (byte c)
-{
-
-
-    rtty_txbit (0); // Start bit
-    // Send bits for for char MSB first
-    for (byte i = 5; i > 0; --i)
-    {
-        if ((c & (1 << (i-1))) != 0)
-            rtty_txbit(1);
-        else
-            rtty_txbit(0);
-    }
-    rtty_txbit (1); // Stop bits
-    rtty_txbit (1);
-}
-
-
-
-void tx(char* string)
-{
-    char c = *string++;
-    byte index = 0, pos = 0;
-    byte shift = 0;
-
-    while (c != '\0')
-    {
-        char* index = strchr(BAUDOT_FIGS, c);
-        if(index != NULL) {
-            pos = index - BAUDOT_FIGS;
-            if(pos > 2 && shift != 1) {
-                shift = 1;
-                rtty_txbyte(BAUDOT_SHIFT_FIGS);
-            }
-            rtty_txbyte (baudot[pos]);
-        } else {
-            c = toupper(c);
-            index = strchr(BAUDOT_LTRS, c);
-            pos = index - BAUDOT_LTRS;
-            if(pos > 2 && shift != 2) {
-                shift = 2;
-                rtty_txbyte(31);
-            }
-            rtty_txbyte (baudot[pos]);
-        }
-        c = *string++;
-    }
-}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-static void SendTones()
-{
-double basefreq = 0;
-double freq2 = 1100 + frequencyshift;
-//while(running)
-//{
-//        tone(1100);
-//}
-tx(TXTEXT);
-}
-
-static void
-terminate(int num)
-{
-    running=false;
-        fprintf(stderr,"Caught signal - Terminating %x\n",num);
-
-}
+#include <vector>
+
+// 两张表按相同的键位排列，码字按发送顺序从高位依次取出。
+static const char figures[] = " \r\n1234567890-\a@!&#'()\"/:;?,.";
+static const char letters[] = " \r\nQWERTYUIOPASDFGHJKLZXCVBNM";
+static const unsigned char codes[] = {
+    4,8,2,29,25,16,10,1,21,28,12,3,13,24,20,18,22,11,5,26,30,9,17,23,14,15,19,6,7
+};
+static_assert(sizeof(figures) == sizeof(letters) && sizeof(letters) == sizeof(codes)+1,
+              "Baudot table size");
 
 int main(int argc, char **argv)
 {
-        float frequency=144.5e6;
-        if (argc > 3)
-        {
-
-
-                 frequency=atof(argv[1]);
-                 SPACE = atoi(argv[2]);
-                 MARK = SPACE + 170;
-                 strcpy(TXTEXT, argv[3]);
-
-        }
-        else
-        {
-                printf("usage : pirtty [frequency(Hz)] [Space Frequency(hz)] [text]\n");
-                exit(0);
-        }
-
-        for (int i = 0; i < 64; i++) {
-        struct sigaction sa;
-
-        std::memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = terminate;
-        sigaction(i, &sa, NULL);
+    bool offline = argc > 1 && !strcmp(argv[1], "-S");
+    if (offline) { ++argv; --argc; }
+    if (argc != 4 || !*argv[3]) {
+        fprintf(stderr, "usage: pirtty [-S] frequency_Hz space_Hz text\n");
+        return 1;
     }
-
-        fmmod=NewFmSender(frequency,100000,14,FifoSize);
-        SendTones();
-        delete fmmod;
-        return 0;
+    char *end;
+    double frequency = strtod(argv[1], &end);
+    if (*end || !(frequency >= 1 && frequency <= 1.6e9)) return 1;
+    long space = strtol(argv[2], &end, 10);
+    if (*end || space <= 0 || space >= 50000 - 170 || frequency + space + 170 > 1.6e9)
+        return 1;
+    std::vector<unsigned char> words;
+    int shift = 0;
+    for (const char *p = argv[3]; *p; ++p) {
+        int c = std::toupper(static_cast<unsigned char>(*p));
+        const char *table = strchr(figures, c) ? figures : letters;
+        const char *key = strchr(table, c);
+        if (!key) {
+            fprintf(stderr, "pirtty: unsupported Baudot character\n");
+            return 1;
+        }
+        int next = table == figures ? 27 : 31;
+        if (key - table > 2 && shift != next) {
+            words.push_back(next);
+            shift = next;
+        }
+        words.push_back(codes[key - table]);
+        // 部分接收机遇到空格后自动切回字母，下一组显式指定换挡。
+        if (c == ' ') shift = 0;
+    }
+    FmTones tones;
+    if (!tones.start(frequency, offline)) return 1;
+    const int mark = space + 170;
+    const unsigned bit = 220000;
+    tones.play(mark, 3 * bit);
+    for (unsigned char word : words) {
+        if (!tones.active()) break;
+        tones.play(space, bit);
+        for (int mask = 16; mask; mask >>= 1)
+            tones.play(word & mask ? mark : space, bit);
+        tones.play(mark, bit * 3 / 2);
+    }
+    tones.play(mark, 3 * bit);
+    return tones.finish();
 }
-
-
-
-
