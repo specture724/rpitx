@@ -1,8 +1,7 @@
 #!/bin/sh
+set -e
 
 echo "Install rpitx - some packages need internet connection -"
-
-ARCH="$(uname -m)"
 
 # The dependencies (csdr, librpitx, ft8_lib) are fetched as git submodules.
 # Clone the repository with --recursive, or run "git submodule update --init".
@@ -31,7 +30,7 @@ check_submodule_revision() {
 }
 
 sudo apt-get update
-sudo apt-get install -y libsndfile1-dev git
+sudo apt-get install -y libsndfile1-dev libsamplerate0-dev git sox
 sudo apt-get install -y imagemagick libfftw3-dev raspi-utils
 # libraspberrypi-dev is only packaged on 32-bit Raspberry Pi OS. On 64-bit OS
 # (Pi 4/5) the VideoCore userland was removed and librpitx no longer needs it,
@@ -44,57 +43,39 @@ sudo apt-get install -y rtl-sdr buffer
 require_submodule csdr
 check_submodule_revision csdr
 cd csdr || exit
-make && sudo make install
+make
+sudo make install
 cd ../ || exit
 
 cd src || exit
 require_submodule librpitx
 check_submodule_revision librpitx
 cd librpitx/src || exit
-# Modern Raspberry Pi OS (Bookworm+) and all 64-bit OS no longer ship the
-# VideoCore userland under /opt/vc (including libbcm_host). librpitx provides
-# its own bcm_host helpers, so strip these obsolete flags that break the build.
-sed -i -e 's|-L/opt/vc/lib||g' -e 's|-lbcm_host||g' Makefile
-make && sudo make install
+make
+sudo make install
 cd ../../ || exit
 
-# The Makefile still references sources that were never committed (pissb) or
-# with wrong paths (piam, pidcf77, pifm), which makes "make install" fail.
-# Patch it so install builds and installs what it lists.
-sed -i \
-  -e 's|\.\./fm/pifm\.c|fm/pifm.c|g' \
-  -e 's|\.\./am/piam\.c|am/piam.c|g' \
-  -e 's|\.\./dcf77/pidcf77\.c|dcf77/pidcf77.c|g' \
-  -e 's|^install: all$|install: all ../piam ../pidcf77|' \
-  -e '/install -m 0755 \.\.\/pissb/d' \
-  Makefile
+require_submodule pift8/ft8_lib
+check_submodule_revision pift8/ft8_lib
 
-# dvbrf builds on 64-bit now: dvbsenco8.s was replaced by portable C (verified
-# bit-identical against it), and DVB-S2 - still 32-bit assembly - falls back to
-# a stub that reports it is unavailable.
-
-cd pift8 || exit
-require_submodule ft8_lib
-check_submodule_revision ft8_lib
-cd ft8_lib || exit
-make && sudo make install
-cd ../ || exit
-make
-cd ../ || exit
-
-make && sudo make install
+make all ../piam ../pifm ../pidcf77
+sudo make install
 cd .. || exit
 
 # Pi 5: build the PIO-based transmitter tools (official /dev/pio0 API).
 # These only make sense on the Raspberry Pi 5 (RP1 PIO hardware).
-if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
+if grep -aq 'brcm,bcm2712' /proc/device-tree/compatible; then
+  sudo apt-get install -y acl
+  make -C src/librpitx/tx0 load
   if (cd src && make ../piofm ../pio_fsk \
       && sudo install -m 0755 ../piofm /usr/local/bin/piofm \
       && sudo install -m 0755 ../pio_fsk /usr/local/bin/pio_fsk); then
     echo "PIO transmitter tools installed (piofm, pio_fsk)"
   else
-    echo "Warning: PIO transmitter tools could not be built (kernel headers missing?)"
+    echo "PIO build failed. Check the RP1 kernel headers." >&2
+    exit 1
   fi
+  exit 0
 fi
 
 printf "\n\n"
