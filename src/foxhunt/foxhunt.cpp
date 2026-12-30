@@ -1,87 +1,27 @@
+#include "../fm_tones.h"
+#include <cstdlib>
 #include <cstring>
-#include <errno.h>
-#include <fcntl.h>
-#include <math.h>
-#include <signal.h>
-#include <stdarg.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <time.h>
-#include <unistd.h>
 
-#include <librpitx/librpitx.h>
-
-int FileFreqTiming;
-
-fmbasesender *fmmod;
-static double GlobalTuningFrequency = 00000.0;
-int FifoSize = 10000; // 10ms
-double frequencyshift = 20000;
-bool running = true;
-
-void playtone(double Frequency, uint32_t Timing) // Timing in 0.1us
+int main(int argc, char **argv)
 {
-  uint32_t SumTiming = 0;
-  SumTiming += Timing % 100;
-  if (SumTiming >= 100) {
-    Timing += 100;
-    SumTiming = SumTiming - 100;
-  }
-  int NbSamples = (Timing / 100);
-
-  while (NbSamples > 0) {
-    usleep(10);
-    int Available = fmmod->GetBufferAvailable();
-    if (Available > FifoSize / 2) {
-      int Index = fmmod->GetUserMemIndex();
-      if (Available > NbSamples)
-        Available = NbSamples;
-      for (int j = 0; j < Available; j++) {
-        fmmod->SetFrequencySample(Index + j, Frequency);
-        NbSamples--;
-      }
+    bool offline = argc > 1 && !strcmp(argv[1], "-S");
+    if (offline) { ++argv; --argc; }
+    if (argc != 3) {
+        fprintf(stderr, "usage: foxhunt [-S] frequency_Hz shift_Hz\n");
+        return 1;
     }
-  }
-}
-
-static void SendTones() {
-  double basefreq = 1100;
-  double freq2 = 1100 + frequencyshift;
-  while (running) {
-    playtone(1100, 10000000);
-    playtone(freq2, 10000000);
-  }
-}
-
-static void terminate(int num) {
-  running = false;
-  fprintf(stderr, "Caught signal - Terminating %x\n", num);
-}
-
-int main(int argc, char **argv) {
-  float frequency = 144.5e6;
-  if (argc > 1) {
-    frequency = atof(argv[1]);
-    frequencyshift = atof(argv[2]);
-  } else {
-    printf("usage : foxhunt frequency(Hz) frequency shift(Hz)\n");
-    exit(0);
-  }
-
-  for (int i = 0; i < 64; i++) {
-    struct sigaction sa;
-
-    std::memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = terminate;
-    sigaction(i, &sa, NULL);
-  }
-
-  fmmod = NewFmSender(frequency, 100000, 14, FifoSize);
-  SendTones();
-  delete fmmod;
-  return 0;
+    char *end;
+    double frequency = strtod(argv[1], &end);
+    if (*end || !(frequency >= 1 && frequency <= 1.6e9 - 1100)) return 1;
+    double second = 1100 + strtod(argv[2], &end);
+    // 两个音调是相对载频的直接频偏。
+    if (end == argv[2] || *end || !(frequency + second >= 1 && frequency + second <= 1.6e9))
+        return 1;
+    FmTones tones;
+    if (!tones.start(frequency, offline)) return 1;
+    do {
+        tones.play(1100, 10000000);
+        tones.play(second, 10000000);
+    } while (!offline && tones.active());
+    return tones.finish(!offline);
 }
