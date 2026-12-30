@@ -31,9 +31,11 @@ Fork and modification for rpitx (c)(F5OEO 2018)
 #include <stdint.h>
 #include <string.h>
 #include <strings.h>
-#include <time.h>
+#include <iostream>
+#include <vector>
 #include <unistd.h>
 #include <librpitx/librpitx.h>
+#include "../finish_sender.h"
 
 #define PROGRAM_VERSION "0.3"
 //Check out main() at the bottom of the file
@@ -71,7 +73,7 @@ Fork and modification for rpitx (c)(F5OEO 2018)
 //The last two bits of an address word's data represent the data type
 //0x3 for text, and 0x0 for numeric.
 #define FLAG_TEXT_DATA 0x3
-#define FLAG_NUMERIC_DATA = 0x0;
+#define FLAG_NUMERIC_DATA 0x0
 
 //Each data word can contain 20 bits of text information. Each character is
 //7 bits wide, ASCII encoded. The bit order of the characters is reversed from
@@ -240,7 +242,7 @@ uint32_t encodeASCII(uint32_t initial_offset, char *str, uint32_t *out)
 }
 
 // Char Translationtable
-char *mirrorTab = new char[10]{0x00, 0x08, 0x04, 0x0c, 0x02, 0x0a, 0x06, 0x0e, 0x01, 0x09};
+static const char mirrorTab[] = {0x00, 0x08, 0x04, 0x0c, 0x02, 0x0a, 0x06, 0x0e, 0x01, 0x09};
 char encodeDigit(char ch)
 {
     if (ch >= '0' && ch <= '9')
@@ -273,79 +275,21 @@ char encodeDigit(char ch)
 
 uint32_t encodeNumeric(uint32_t initial_offset, char *str, uint32_t *out)
 {
-    //Number of words written to *out
-    uint32_t numWordsWritten = 0;
-
-    //Data for the current word we're writing
-    uint32_t currentWord = 0;
-
-    //Nnumber of bits we've written so far to the current word
-    uint32_t currentNumBits = 0;
-
-    //Position of current word in the current batch
-    uint32_t wordPosition = initial_offset;
-
-    while (*str != 0)
+    uint32_t *start = out;
+    while (*str)
     {
-        unsigned char c = *str;
-        str++;
-        //Encode the digit bits backwards
-        for (int i = 0; i < NUMERIC_BITS_PER_DIGIT; i++)
+        // 查表结果已按发送顺序排列，末尾用空格填充。
+        uint32_t word = 0;
+        for (int bits = 0; bits < NUMERIC_BITS_PER_WORD; bits += NUMERIC_BITS_PER_DIGIT)
+            word = (word << NUMERIC_BITS_PER_DIGIT) | encodeDigit(*str ? *str++ : ' ');
+        *out++ = encodeCodeword(word | FLAG_MESSAGE);
+        if (++initial_offset == BATCH_SIZE)
         {
-            currentWord <<= 1;
-            char digit = encodeDigit(c);
-            digit = ((digit & 1) << 3) |
-                    ((digit & 2) << 1) |
-                    ((digit & 4) >> 1) |
-                    ((digit & 8) >> 3);
-
-            currentWord |= (digit >> i) & 1;
-            currentNumBits++;
-            if (currentNumBits == NUMERIC_BITS_PER_WORD)
-            {
-                //Add the MESSAGE flag to our current word and encode it.
-                *out = encodeCodeword(currentWord | FLAG_MESSAGE);
-                out++;
-                currentWord = 0;
-                currentNumBits = 0;
-                numWordsWritten++;
-
-                wordPosition++;
-                if (wordPosition == BATCH_SIZE)
-                {
-                    //We've filled a full batch, time to insert a SYNC word
-                    //and start a new one.
-                    *out = SYNC;
-                    out++;
-                    numWordsWritten++;
-                    wordPosition = 0;
-                }
-            }
+            *out++ = SYNC;
+            initial_offset = 0;
         }
     }
-
-    //Write remainder of message
-    if (currentNumBits > 0)
-    {
-        //Pad out the word to 20 bits with zeroes
-        currentWord <<= 20 - currentNumBits;
-        *out = encodeCodeword(currentWord | FLAG_MESSAGE);
-        out++;
-        numWordsWritten++;
-
-        wordPosition++;
-        if (wordPosition == BATCH_SIZE)
-        {
-            //We've filled a full batch, time to insert a SYNC word
-            //and start a new one.
-            *out = SYNC;
-            out++;
-            numWordsWritten++;
-            wordPosition = 0;
-        }
-    }
-
-    return numWordsWritten;
+    return out - start;
 }
 
 /**
@@ -417,7 +361,7 @@ void encodeTransmission(int repeatIndex, int address, int fb, char *message, uin
     //Pad out the last batch with IDLE to write multiple of BATCH_SIZE + 1
     //words (+ 1 is there because of the SYNC words)
     size_t written = out - start;
-    size_t padding = (BATCH_SIZE + 1) - written % (BATCH_SIZE + 1);
+    size_t padding = (BATCH_SIZE + 1 - written % (BATCH_SIZE + 1)) % (BATCH_SIZE + 1);
     for (size_t i = 0; i < padding; i++)
     {
         *out = IDLE;
@@ -446,7 +390,7 @@ size_t textMessageLength(int repeatIndex, int address, int numChars)
     numWords++;
 
     //Pad out last batch with idles
-    numWords += BATCH_SIZE - (numWords % BATCH_SIZE);
+    numWords += (BATCH_SIZE - numWords % BATCH_SIZE) % BATCH_SIZE;
 
     //Batches consist of 16 words each and are preceded by a sync word.
     //So we add one word for every 16 message words
@@ -482,7 +426,7 @@ size_t numericMessageLength(int repeatIndex, int address, int numChars)
     numWords++;
 
     //Pad out last batch with idles
-    numWords += BATCH_SIZE - (numWords % BATCH_SIZE);
+    numWords += (BATCH_SIZE - numWords % BATCH_SIZE) % BATCH_SIZE;
 
     //Batches consist of 16 words each and are preceded by a sync word.
     //So we add one word for every 16 message words
@@ -497,25 +441,25 @@ size_t numericMessageLength(int repeatIndex, int address, int numChars)
     return numWords;
 }
 
-void SendFsk(uint64_t Freq, bool Inverted, int SR, bool debug, uint32_t *Message, int Size)
+int SendFsk(uint64_t Freq, bool Inverted, int SR, bool debug, const uint32_t *Message, int Size, bool symbolsOnly)
 {
 
     float Deviation = 4500;
     int FiFoSize = 12000;
     if (debug)
         fprintf(stderr, "Fifo Size = %d, Size = %d, Baud rate = %d\n", FiFoSize, Size, SR);
-    fskbasesender *fsktest = NewFskBurst(Freq - Deviation, SR, Deviation * 2, 14, FiFoSize, 1, 0.0);
+    if ((!symbolsOnly && Freq <= 4500) || !Message || Size <= 0 || Size > INT32_MAX/32) return 1;
 
     unsigned char *TabSymbol = (unsigned char *)malloc(Size * 32);
+    if (!TabSymbol) return 1;
     int Sym = 0;
 
     for (int i = 0; i < Size; i++)
     {
-        if (!Inverted)
-            Message[i] = ~Message[i];
+        uint32_t word = Inverted ? Message[i] : ~Message[i];
         for (int j = 31; j >= 0; j--)
         {
-            TabSymbol[Sym] = (Message[i] >> j) & 0x1;
+            TabSymbol[Sym] = (word >> j) & 0x1;
             if (debug)
             {
                 fprintf(stderr, "%x", TabSymbol[Sym]);
@@ -529,7 +473,16 @@ void SendFsk(uint64_t Freq, bool Inverted, int SR, bool debug, uint32_t *Message
     }
     if (debug)
         fprintf(stderr, "Symbols=%d\n", Sym);
-    fsktest->SetSymbols(TabSymbol, Sym);
+    // 直接输出发送器使用的符号，跳过硬件初始化。
+    if (symbolsOnly) {
+        bool ok = fwrite(TabSymbol, 1, Sym, stdout) == (size_t)Sym && fflush(stdout) == 0;
+        free(TabSymbol);
+        return !ok;
+    }
+    dbg_setlevel(1);
+    fskbasesender *fsktest = NewFskBurst(Freq - 4500, SR, Deviation * 2, 14, FiFoSize, 1, 0.0);
+    if (fsktest->ok()) fsktest->SetSymbols(TabSymbol, Sym);
+    free(TabSymbol);
 
     /*for(i=0;i<FiFoSize;i++)
 		{
@@ -538,7 +491,7 @@ void SendFsk(uint64_t Freq, bool Inverted, int SR, bool debug, uint32_t *Message
 		fsktest->SetSymbols(TabSymbol,FiFoSize);
 		sleep(1);*/
 
-    fsktest->stop();
+    return finish_sender(fsktest);
 }
 
 void print_usage(void)
@@ -549,7 +502,8 @@ void print_usage(void)
 Usage:\npocsag  [-f Frequency] [-i] [-r Rate]\n\
 -f float      central frequency Hz(50 kHz to 1500 MHz),\n\
 -r int        baud rate (512, 1200 or 2400. Default 1200 bps),\n\
--b int        function bits (0-3. Default 3),\n\
+-S            write raw symbols (one byte 0 or 1 each) to stdout, no hardware,\n\
+-b int        function bits (0-3. Default 3 for text, 0 for numeric),\n\
 -n            use numeric messages,\n\
 -t int        repeat messages X times (Default 4)\n\
 -i            invert the modulation polarity,\n\
@@ -561,21 +515,18 @@ Usage:\npocsag  [-f Frequency] [-i] [-r Rate]\n\
 } /* end function print_usage */
 
 int main(int argc, char *argv[]) {
-    //Read in lines from STDIN.
-    //Lines are in the format of address:message
-    //The program will encode transmissions for each message, writing them
-    //to STDOUT. It will also encode a rand amount of silence between them,
-    //from 1-10 seconds in length, to act as a simulated "delay".
+    // 每行格式为地址、可选功能字母、冒号和消息。
     int a;
     int anyargs = 1;
     uint64_t SetFrequency = 466230000L;
     int SetRate = 1200;
-    int SetFunctionBits = 3;
+    int SetFunctionBits = -1;
+    bool symbolsOnly = false;
     int REPEAT_COUNT = 4;
     bool SetInverted = false;
     bool debug = false;
     while (1) {
-        a = getopt(argc, argv, "b:dnf:ir:t:");
+        a = getopt(argc, argv, "Sb:dnf:ir:t:");
 
         if (a == -1) {
             if (anyargs)
@@ -586,31 +537,43 @@ int main(int argc, char *argv[]) {
         anyargs = 1;
 
         switch (a) {
+            case 'S':
+                symbolsOnly = true;
+            break;
             case 'n': // Numeric messages
                 numeric = true;
             break;
             case 't':
+                if (!*optarg || strspn(optarg, "0123456789") != strlen(optarg) ||
+                    strtol(optarg, nullptr, 10) > INT32_MAX / 32 / (BATCH_SIZE + 1))
+                    return 1;
                 REPEAT_COUNT = atoi(optarg);
+                if (!REPEAT_COUNT) return 1;
             break;
             case 'd': // Debug
                 debug = true;
             break;
 
             case 'f': // Frequency
-                SetFrequency = atof(optarg);
+            {
+                char *end;
+                double hz = strtod(optarg, &end);
+                if (*end || !(hz >= 4501 && hz <= 1.6e9 - 4500)) return 1;
+                SetFrequency = static_cast<uint64_t>(hz);
+            }
             break;
 
             case 'b': // Function bits
-                SetFunctionBits = -1;
-                sscanf(optarg, "%d", &SetFunctionBits);
-                if (SetFunctionBits < 0 || SetFunctionBits > 3)
+                if (strlen(optarg) != 1 || *optarg < '0' || *optarg > '3')
                 {
                     fprintf(stderr, "Invalid function bits!");
                     print_usage();
                     exit(1);
                 }
+                SetFunctionBits = *optarg - '0';
             break;
             case 'r': // Baud rate
+                if (strlen(optarg) > 4 || strspn(optarg, "0123456789") != strlen(optarg)) return 1;
                 SetRate = atoi(optarg);
                 switch (SetRate) {
                     case 512:
@@ -633,73 +596,43 @@ int main(int argc, char *argv[]) {
             break;
         }
     }
-    dbg_setlevel(1);
+    if (SetFunctionBits < 0)
+        SetFunctionBits = numeric ? FLAG_NUMERIC_DATA : FLAG_TEXT_DATA;
     char line[65536];
-    char *endptr;
-    srand(time(NULL));
-
     int msgIndex = 0;
-    size_t completeLength = 0;
-    uint32_t *completeTransmission =
-        (uint32_t *)malloc(sizeof(uint32_t) * 0);
-    for (;;) {
-        if (fgets(line, sizeof(line), stdin) == NULL)
-            break;
-
-        size_t colonIndex = 0;
-        for (size_t i = 0; i < sizeof(line); i++) {
-            if (line[i] == 0) {
-                fputs("Malformed Line!", stderr);
-                return 1;
-            }
-            if (line[i] == ':') {
-                colonIndex = i;
-                break;
-            }
-        }
-
-        int address = (int)strtol(line, &endptr, 10);
-        char *message = line + colonIndex + 1;
-
-        // If address is followed by a letter, this set the function bits
-        switch (*endptr) {
-            case 'a':
-            case 'A':
-                SetFunctionBits = 0;
-                break;
-            case 'b':
-            case 'B':
-                SetFunctionBits = 1;
-                break;
-            case 'c':
-            case 'C':
-                SetFunctionBits = 2;
-                break;
-            case 'd':
-            case 'D':
-                SetFunctionBits = 3;
-                break;
+    std::vector<uint32_t> completeTransmission;
+    while (std::cin.getline(line, sizeof(line))) {
+        size_t length = std::cin.gcount() - !std::cin.eof();
+        if (strlen(line) != length || line[0] < '0' || line[0] > '9') return 1;
+        if (line[length - 1] == '\r') line[--length] = 0;
+        char *endptr;
+        long address = strtol(line, &endptr, 10);
+        if (address > 0x1fffff) return 1;
+        int function = SetFunctionBits;
+        if (*endptr >= 'a' && *endptr <= 'd') function = *endptr++ - 'a';
+        else if (*endptr >= 'A' && *endptr <= 'D') function = *endptr++ - 'A';
+        if (*endptr != ':' || !endptr[1]) return 1;
+        char *message = endptr + 1;
+        size_t chars = strlen(message);
+        for (size_t i = 0; i < chars; ++i) {
+            if ((unsigned char)message[i] > 127 ||
+                (numeric && !strchr("0123456789 uU-_()[]", message[i]))) return 1;
         }
 
         for (int x = 0; x < REPEAT_COUNT; x++) {
             size_t messageLength = numeric
-                                       ? numericMessageLength(msgIndex, address, strlen(message))
-                                       : textMessageLength(msgIndex, address, strlen(message));
+                                       ? numericMessageLength(msgIndex, address, chars)
+                                       : textMessageLength(msgIndex, address, chars);
 
-            uint32_t *transmission =
-                (uint32_t *)malloc(sizeof(uint32_t) * messageLength);
-
-            encodeTransmission(msgIndex, address, SetFunctionBits, message, transmission);
-            size_t beforeLength = completeLength + 0;
-            fprintf(stderr, "DEBUG DATA = I=%d   P=%p T=%d L=%d\n", msgIndex, completeTransmission, completeLength, messageLength);
-            completeLength += messageLength;
-            completeTransmission = (uint32_t *)realloc(completeTransmission, sizeof(uint32_t) * completeLength);
-            for (size_t byteI = 0; byteI < messageLength; byteI++) {
-                completeTransmission[beforeLength + byteI] = transmission[byteI];
-            }
-            // free(transmission);
+            size_t completeLength = completeTransmission.size();
+            if (messageLength > INT32_MAX/32 - completeLength) return 1;
+            if (debug) fprintf(stderr, "DEBUG DATA = I=%d T=%zu L=%zu\n", msgIndex, completeLength, messageLength);
+            completeTransmission.resize(completeLength + messageLength);
+            encodeTransmission(msgIndex, address, function, message, completeTransmission.data() + completeLength);
             msgIndex++;
         }
     }
-    SendFsk(SetFrequency, SetInverted, SetRate, debug, completeTransmission, completeLength);
+    if (!std::cin.eof() || std::cin.bad()) return 1;
+    return SendFsk(SetFrequency, SetInverted, SetRate, debug, completeTransmission.data(),
+                   completeTransmission.size(), symbolsOnly);
 }
