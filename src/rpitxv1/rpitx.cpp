@@ -148,7 +148,7 @@ int main(int argc, char* argv[])
 		case 'p':  //	ppmcorrection
 			errno = 0;
 			ppmpll = strtof(optarg, &endptr);
-			if (errno || endptr == optarg || *endptr || !std::isfinite(ppmpll))
+			if (errno || endptr == optarg || *endptr || !(std::fabs(ppmpll) <= 500000))
 				fatal("Invalid ppm: %s\n", optarg);
 			break;
 		case 'h': // help
@@ -266,11 +266,13 @@ int main(int argc, char* argv[])
             case MODE_RPITX_RFA://Amplitude
             {
                 amsender=NewAmSender(SetFrequency,SampleRate,14,FifoSize);
+                if (ppmpll) amsender->Setppm(ppmpll);
             }
             break;
             case MODE_RPITX_RF://Frequency
             {
                 fmsender=NewFmSender(SetFrequency,SampleRate,14,FifoSize);
+                if (ppmpll) fmsender->Setppm(ppmpll);
             }
 
     }        

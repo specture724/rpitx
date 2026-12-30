@@ -87,7 +87,7 @@ int main(int argc, char* argv[])
 			break;
 		case 'p': //ppm
       ppm = strtof(optarg, &endptr);
-      if (endptr == optarg || *endptr || !std::isfinite(ppm) || ppm <= 0.0f || ppm >= 1e6f) {
+      if (endptr == optarg || *endptr || !(std::fabs(ppm) <= 500000)) {
         fprintf(stderr, "tune: not a valid ppm - '%s'", optarg);
         exit(1);
       }
