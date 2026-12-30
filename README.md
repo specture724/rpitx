@@ -1,37 +1,56 @@
 ![rpitx banner](/doc/rpitxlogo.png)
-# About rpitx
-**rpitx** is a general radio frequency transmitter for Raspberry Pi which doesn't require any other hardware unless filter to avoid intererence. It can handle frequencies from 5 KHz up to 1500 MHz.
+# rpitx for Raspberry Pi 5
 
-Rpitx is a software made for educational on RF system. It has not been tested for compliance with regulations governing transmission of radio signals. You are responsible for using your Raspberry Pi legally.
+[简体中文](README.zh-CN.md) · [Board support](#hardware) · [Validation](PI5_VALIDATION.md) · [DVB and AM measurements](CONTINUOUS.md)
 
-A forum is available : https://groups.io/g/rpitx
+This fork ports Evariste Courjaud's **rpitx** to the Raspberry Pi 5 RP1
+controller. It includes PIO and PLL transmitters, portable C encoders for
+DVB-S and DVB-S2, and offline tests for modulation and file conversion.
+Earlier boards retain the BCM backend.
 
-_Created by Evariste Courjaud F5OEO. See Licence for using it.
+The Pi 5 port is experimental. GPIO produces harmonics. Use suitable
+filtering, attenuation and a shielded load for bench work. Transmit only
+where authorized. The offline example below leaves the radio off.
 
-# Installation
+## Quick start on a 64-bit Pi 5
 
-Assuming a Raspbian Lite installation (raspios-bookworm) : [https://www.raspberrypi.org/downloads/raspbian/](https://www.raspberrypi.com/software/operating-systems/#raspberry-pi-os-32-bit)
+Use Git to fetch the three pinned submodules. GitHub's source archives omit
+their contents. Install the headers for the running kernel before building
+the Pi 5 hardware backends.
 
-Be sure to have git package installed :
 ```sh
 sudo apt-get update
-sudo apt-get install git
-```
-Review `install.sh` before installation. The Pi 5 installation leaves the boot clock configuration unchanged.
-
-This fork keeps the DSP/transmitter dependencies (csdr, librpitx,
-ft8_lib) as git submodules, so clone with --recursive:
-
-```sh
-git clone --recursive git@github.com:specture724/rpitx.git
+sudo apt-get install git build-essential libsndfile1-dev libsamplerate0-dev sox python3 python3-numpy
+git clone --recurse-submodules https://github.com/specture724/rpitx.git
 cd rpitx
-./install.sh
+mkdir -p .phase2
+export TMPDIR="$PWD/.phase2"
+make -C src -j3 all ../piofm ../pio_fsk ../piam ../pifm ../pidcf77
+./pift8 -S -m 'CQ DX K1ABC FN42'
+make -C src check check-iq
 ```
-Make a reboot in order to use **rpitx** in a stable state.
-That's it !
+
+The FT8 example prints 79 tones. For an existing checkout, update the
+submodule URLs and fetch the recorded revisions with
+
 ```sh
-sudo reboot
+git submodule sync --recursive
+git submodule update --init --recursive
 ```
+
+For a system-wide installation, review [install.sh](install.sh) before
+running `./install.sh`. On Pi 5 it installs dependencies and tools,
+loads the external TX0 module for DVB and leaves the boot clock settings
+unchanged. See [DVB setup](#dvb-on-raspberry-pi-5) for subsequent boots.
+
+## Repositories
+
+| Repository | Role |
+| --- | --- |
+| [rpitx](https://github.com/specture724/rpitx) | Applications, C encoders, scripts and tests |
+| [librpitx](https://github.com/specture724/librpitx) | BCM and RP1 backends, PIO programs and TX0 |
+| [ft8_lib](https://github.com/specture724/ft8_lib/tree/rpitx-compat) | C++ encoder on the `rpitx-compat` branch |
+| [csdr](https://github.com/specture724/csdr) | DSP tools for the shell pipelines |
 
 # Hardware
 ![bpf](/doc/bpf-warning.png)
@@ -47,11 +66,10 @@ sudo reboot
 | Pi3B|OK|
 | Pi3B+|OK|
 | Pi4|In beta mode|
-| Pi5|RP1 backends, offline validation below|
+| Pi5 | RP1 on 64-bit DragonOS, [bench results](CONTINUOUS.md) |
 
-On the Raspberry Pi 5 the output pin depends on the frequency - see the
-Pi 5 section below - but on every other model, plug a wire on GPIO 4,
-means Pin 7 of the GPIO header ([header P1](http://elinux.org/RPi_Low-level_peripherals#General_Purpose_Input.2FOutput_.28GPIO.29)). This acts as the antenna. The optimal length of the wire depends the frequency you want to transmit on, but it works with a few centimeters for local testing.
+The BCM backend uses GPIO4, physical pin 7. Pi 5 routes the output to
+GPIO4 or GPIO6, physical pin 31, depending on the mode and frequency.
 
 # Raspberry Pi 5 (RP1) support
 
@@ -60,21 +78,17 @@ PLL/PWM/PCM DMA paths the original rpitx relies on. This fork adds RP1
 backends so the most useful modes transmit again.
 
 PIO requires access to `/dev/pio0`. Clock control uses privileged hardware access.
-The checks below run as an ordinary user. They leave the GPIO outputs disabled.
 
 ## Pi 5 build and verification
 
-Run from the repository root with the build dependencies, libsamplerate0-dev, Python 3 and SoX
-installed. The ARM comparison needs arm-linux-gnueabihf-gcc and AArch32
-execution support. The build uses the headers and static archive from
-`src/librpitx`. Rebuild all clients together after changing the sender interfaces.
+The build uses the headers and static archive from `src/librpitx`.
+Rebuild all clients together after changing sender interfaces. The optional
+ARM32 comparison requires `arm-linux-gnueabihf-gcc` and AArch32 execution
+support. The FT8 comparison requires the WSJT-X `ft8code` program.
 
 ```sh
-mkdir -p .phase2
-export TMPDIR="$PWD/.phase2"
-make -C src/librpitx/tx0 load
-make -C src -j3 all ../piofm ../pio_fsk ../piam ../pifm ../pidcf77
-make -C src check check-arm check-iq
+make -C src check-arm
+make -C src check-ft8
 ```
 
 The checks cover software timing, input validation, audio conversion and
@@ -88,7 +102,7 @@ and [RTL-SDR measurements](CHAMBER.md).
 | RP1 PIO + DMA | AM/IQ | below 1 MHz | 25 Mbit/s serial output, 32-bit phase accumulator |
 | RP1 PIO + DMA | FM/AM/IQ sample streams | 1 to 20 MHz inclusive | 100 Mbit/s serial output, 32-bit phase accumulator |
 | `pll_video` + CPU | higher carriers and OOK/FSK bursts | up to 1.6 GHz requested | absolute deadlines |
-| PIO bit-serial + NCO | DVB-S and DVB-S2 | fundamental up to 25 MHz | 32-bit phase accumulator |
+| PIO + TX0 | DVB-S and DVB-S2 | fundamental up to 25 MHz | packed QPSK or 32-bit phase accumulator |
 
 | Tool | Status | Notes |
 |---|---|---|
@@ -146,7 +160,9 @@ of 3, 2.5 or 2, at least four bits per fundamental cycle and symbol, and
 harmonic. Both paths drain queued samples on normal shutdown and report
 producer underruns. See CONTINUOUS.md for RF measurements and limits.
 
-On Pi 5, DVB transmission requires /dev/pio0 and /dev/rpitx-tx0.
+### DVB on Raspberry Pi 5
+
+On Pi 5, DVB transmission requires `/dev/pio0` and `/dev/rpitx-tx0`.
 Install matching kernel headers and the acl package. Run
 `make -C src/librpitx/tx0 load` as the transmitting user after each boot.
 This loads an out-of-tree module and grants that user write access.
@@ -383,9 +399,8 @@ We can also live transmitting a received band frequency. Here the input frequenc
 We assume that input frequency is tuned on FM station. It is demodulated and modulate to SSB on 434MHZ. SSB is not HiFi, so prefere to choose a talk radio, music sounds like bit weird !
 
 
-# To continue
-**rpitx** is a generic RF transmitter. There is a lot of modulation to do with it and also documentation to make all that easy to contribute. This will be the next step ! Feel free to inspect scripts, change parameters (frequencies, audio input, pictures...). 
+## Credits and licensing
 
-# Credits
-All rights of the original authors reserved.
-I try to include all licences and authors in sourcecode. Need to write all references in this section.  
+Original rpitx by Evariste Courjaud, F5OEO. Raspberry Pi 5 port maintained
+by specture724. See the [GNU GPL v3](LICENCE), the notices in individual
+source files and the licenses of the linked dependencies.

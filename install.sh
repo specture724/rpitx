@@ -30,7 +30,7 @@ check_submodule_revision() {
 }
 
 sudo apt-get update
-sudo apt-get install -y libsndfile1-dev libsamplerate0-dev git sox
+sudo apt-get install -y build-essential libsndfile1-dev libsamplerate0-dev git sox
 sudo apt-get install -y imagemagick libfftw3-dev raspi-utils
 # libraspberrypi-dev is only packaged on 32-bit Raspberry Pi OS. On 64-bit OS
 # (Pi 4/5) the VideoCore userland was removed and librpitx no longer needs it,
