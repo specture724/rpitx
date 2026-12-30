@@ -445,9 +445,6 @@ int SendFsk(uint64_t Freq, bool Inverted, int SR, bool debug, const uint32_t *Me
 {
 
     float Deviation = 4500;
-    int FiFoSize = 12000;
-    if (debug)
-        fprintf(stderr, "Fifo Size = %d, Size = %d, Baud rate = %d\n", FiFoSize, Size, SR);
     if ((!symbolsOnly && Freq <= 4500) || !Message || Size <= 0 || Size > INT32_MAX/32) return 1;
 
     unsigned char *TabSymbol = (unsigned char *)malloc(Size * 32);
@@ -480,16 +477,9 @@ int SendFsk(uint64_t Freq, bool Inverted, int SR, bool debug, const uint32_t *Me
         return !ok;
     }
     dbg_setlevel(1);
-    fskbasesender *fsktest = NewFskBurst(Freq - 4500, SR, Deviation * 2, 14, FiFoSize, 1, 0.0);
+    fskbasesender *fsktest = NewFskBurst(Freq - 4500, SR, Deviation * 2, 14, Sym, 1, 0.0);
     if (fsktest->ok()) fsktest->SetSymbols(TabSymbol, Sym);
     free(TabSymbol);
-
-    /*for(i=0;i<FiFoSize;i++)
-		{
-			TabSymbol[i]=1;
-		}	
-		fsktest->SetSymbols(TabSymbol,FiFoSize);
-		sleep(1);*/
 
     return finish_sender(fsktest);
 }

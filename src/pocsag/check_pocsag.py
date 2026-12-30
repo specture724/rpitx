@@ -78,6 +78,9 @@ data = b"6:1234567890"
 symbols = encode(data, "-n", "-b", "2", "-t", "2")
 assert len(symbols) == 576 + 2 * 17 * 32
 assert decode(symbols, 1200, "numeric") == [(6, 2, "1234567890")] * 2
+long_message = encode(data, "-n", "-b", "2", "-t", "22")
+assert len(long_message) == 576 + 22 * 17 * 32
+assert decode(long_message, 2400, "numeric") == [(6, 2, "1234567890")] * 22
 assert encode(data, "-i") == bytes(1 - bit for bit in encode(data))
 encode(b"1:" + b"x" * 65533 + b"\n")
 for bad in (b"", b":x", b"-1:x", b"2097152:x", b"4294967296:x", b"1e:x",
