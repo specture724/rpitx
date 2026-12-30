@@ -6,8 +6,7 @@ bit-identical to it at both code rates it had, and covers the eight other
 short-frame rates as well. The assembly stays in the tree as the reference the
 C was derived from, and as the oracle the tests still run against.
 
-This document is how that was worked out, since the assembly - not the
-standard - is the specification the receiver population expects.
+The reference comparisons use ARM32 assembly, GNU Radio and LeanSDR.
 
 ## Scope
 
@@ -147,23 +146,10 @@ Reed-Muller basis, each of the 32 bits that gives is sent twice with the
 second inverted if the low bit is set, and the 64 bits are XORed with a fixed
 scrambling sequence.
 
-The basis and that sequence were **recovered from the assembly's two headers**
-rather than read out of the standard, so it is worth being precise about what
-that does and does not establish:
-
-* XORing the two headers' PLS parts cancels the scrambling, and the result has
-  equal adjacent pairs - confirming the doubling structure - and equals
-  `0x0f0f0f0f ^ 0x00ff00ff` doubled, which is exactly the two basis rows the
-  two MODCODs differ in. That pins rows 2 and 3 and the whole construction.
-* Backing the scrambling sequence out of each header separately gives the same
-  64 bits both times, which pins rows 0 and 1 as well.
-* Row 4 (`0x0000ffff`) is used only by MODCODs 8, 9 and 10 and is therefore
-  **extrapolated**: it is the next term of a run-length doubling sequence whose
-  first four terms are confirmed (`0x55555555`, `0x33333333`, `0x0f0f0f0f`,
-  `0x00ff00ff`), each with its zeros first. Row 5 is never used at QPSK.
-* MODCOD numbering is confirmed at two points six apart, 1/4 = 1 and 3/4 = 7,
-  and there are exactly five standard rates between them, so the ordering and
-  the membership of the list are both pinned. 4/5, 5/6 and 8/9 continue it.
+The PLS bits select the generator rows in order from bit 6 down to bit 1.
+The 64-bit scrambling sequence is `0x719d83c953422dfa`, MSB first.
+`check_header.py` compares all 90 symbols of every short QPSK header
+against GNU Radio's `dvbs2_physical_cc` with pilots disabled.
 
 `dvbs2_enc_test.c` decodes the PLHEADER back out of the encoder's own output
 the way a receiver would and checks it names the right MODCOD and TYPE, that
@@ -221,7 +207,7 @@ Same output, different route:
 
 ## Verification
 
-Two independent checks, both in this directory:
+The following tests cover the encoder and phase output.
 
 * `./dvbs2_oracle_test.sh` - IQ output identical to the assembly's for
   2000 packets x {1/4, 3/4} x {0.35, 0.25, 0.20}. Needs
@@ -235,9 +221,9 @@ Two independent checks, both in this directory:
   is a loopback: it maps the words to carrier phases the way `dvbrf` does,
   then decodes those phases the way a receiver would - PLHEADER off, PL
   descramble, BB descramble, follow SYNCD - and compares the transport stream
-  that comes out with the one that went in. Portable, no assembly needed, and
-  it runs every check at all ten code rates - which is the only verification
-  the eight new ones have.
+  that comes out with the one that went in. This runs for all ten code rates.
+* `make -C src check-dvb-rx` from the project root uses GNU Radio to verify
+  the headers and leandvb to demodulate the phase output from `dvbrf -S`.
 
 Nothing has been transmitted on air.
 

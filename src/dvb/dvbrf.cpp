@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <math.h>
+#include <sys/stat.h>
+#include <limits.h>
+#include <utility>
+#include "../finish_sender.h"
 
 // DVBS ENCODER
 extern "C" 
@@ -24,29 +28,26 @@ extern "C" uchar*	interleave 	(uchar* packetin) ;
 // must be pointer-sized.
 extern "C" uint32_t _dvbs2arm_control (uint32_t command, uintptr_t param1) ;
 extern "C" uchar* _dvbs2arm_process_packet (uchar *packet188) ;
+extern "C" uchar* dvbs2_finish(void);
 
-bool running=true;
+volatile sig_atomic_t running=1;
 
 #define PROGRAM_VERSION "0.1"
-
-void SimpleTestFileIQ(uint64_t Freq)
-{
-	
-}
 
 void print_usage(void)
 {
 
 fprintf(stderr,\
 "\ndvbrf -%s\n\
-Usage:\ndvbrf [-i File Input][-s Samplerate][-l] [-f Frequency] [-h Harmonic number] \n\
+Usage:\ndvbrf [-i File Input][-s Samplerate][-l] [-f Frequency] [-n Harmonic number] \n\
 -i            path to Transport Stream File Input \n\
--s            SampleRate 10000-1000000 (symbols/s) \n\
+-S            write phase indices (one byte per symbol) to stdout, no GPIO \n\
+-s            SampleRate 1-1000000 (symbols/s) \n\
 -m            Mode : {dvbs,dvbs2}, default dvbs \n\
 -c            Fec : dvbs {1/2,2/3,3/4,5/6,7/8,carrier} \n\
 -c            dvbs2 {1/4,1/3,2/5,1/2,3/5,2/3,3/4,4/5,5/6,8/9} \n\
 -r            dvbs2 rolloff : {0.35,0.25,0.20}, default 0.35 \n\
--f float      central frequency Hz(50 kHz to 1500 MHz),\n\
+-f float      target frequency in Hz, up to 1600 MHz, subject to backend limits\n\
 -l            loop mode for file input\n\
 -n            Use harmonic number n\n\
 -?            help (this help).\n\
@@ -58,11 +59,9 @@ PROGRAM_VERSION);
 } /* end function print_usage */
 
 static void
-terminate(int num)
+terminate(int)
 {
     
-	if(running)
-		fprintf(stderr,"Caught signal - Terminating %x\n",num);
 	running=false;	
    
 }
@@ -73,15 +72,15 @@ terminate(int num)
 int main(int argc, char* argv[])
 {
 	int a;
-	int anyargs = 1;
-	float SetFrequency=434e6;
+	bool symbols = false;
+	double SetFrequency=434e6;
+	char *end;
+	bool manualHarmonic = false;
+	int result = 0;
 	int SampleRate=48000;
 	bool loop_mode_flag=false;
 	char* FileName=NULL;
 	int Harmonic=1;
-	enum {typeiq_i16,typeiq_u8,typeiq_float,typeiq_double};
-	int InputType=typeiq_i16;
-	int Decimation=1;
 	int FEC=-1;
 	const char *FecArg=NULL;
 	int FecS2=0x34;                 // 0x34 = 3/4, as the encoder numbers them
@@ -91,36 +90,32 @@ int main(int argc, char* argv[])
 	int nbphase=4;
 	while(1)
 	{
-		a = getopt(argc, argv, "i:f:s:n:lt:c:m:r:");
+		a = getopt(argc, argv, "Si:f:s:n:lc:m:r:");
 	
-		if(a == -1) 
-		{
-			if(anyargs) break;
-			else a='h'; //print usage and exit
-		}
-		anyargs = 1;	
+		if(a == -1) break;
 
 		switch(a)
 		{
+		case 'S':
+			symbols = true;
+			break;
 		case 'i': // File name
 			FileName = optarg;
 			break;
 		case 'f': // Frequency
-			SetFrequency = atof(optarg);
+			SetFrequency = strtod(optarg, &end);
+			if (*end || !(SetFrequency >= 1 && SetFrequency <= 1.6e9)) return 1;
 			break;
 		case 's': // SampleRate (Only needeed in IQ mode)
-			SampleRate = atoi(optarg);
-			if(SampleRate>MAX_SAMPLERATE) 
 			{
-				
-				
-					 fprintf(stderr,"SampleRate too high : >%d sample/s",MAX_SAMPLERATE);
-					 exit(1);
-						
-			};	
+				long rate = strtol(optarg, &end, 10);
+				if (*end || rate <= 0 || rate > MAX_SAMPLERATE) return 1;
+				SampleRate = rate;
+			}
 			break;
 		case 'c': // FEC
 			FecArg=optarg;
+			FEC=-1;
 			if(strcmp("1/2",optarg)==0) FEC=1;
 			if(strcmp("2/3",optarg)==0) FEC=2;
 			if(strcmp("3/4",optarg)==0) FEC=3;
@@ -137,10 +132,19 @@ int main(int argc, char* argv[])
 			break;
 		case 'm': // Mode
 			if(strcmp("dvbs",optarg)==0) DVB_Mode=DVBS;
-			if(strcmp("dvbs2",optarg)==0) DVB_Mode=DVBS2;
+			else if(strcmp("dvbs2",optarg)==0) DVB_Mode=DVBS2;
+			else { fprintf(stderr, "Unknown DVB mode\n"); return 1; }
 		break;		
 		case 'n': // help
-			Harmonic=atoi(optarg);
+			{
+				long h = strtol(optarg, &end, 10);
+				if (*end || h < 1 || h > INT_MAX || !(h & 1)) {
+					fprintf(stderr, "Expected a positive odd harmonic\n");
+					return 1;
+				}
+				Harmonic = h;
+				manualHarmonic = true;
+			}
 			break;
 		case 'l': // loop mode
 			loop_mode_flag = true;
@@ -167,7 +171,7 @@ int main(int argc, char* argv[])
 		}/* end switch a */
 	}/* end while getopt() */
 
-	if(FileName==NULL) {fprintf(stderr,"Need an input\n");exit(1);}
+	if(FileName==NULL || optind != argc) {print_usage(); return 1;}
 	// The two modes accept different code rates, so -c is checked against the
 	// mode rather than against DVB-S alone.
 	if(DVB_Mode==DVBS2)
@@ -195,7 +199,7 @@ int main(int argc, char* argv[])
 			"or carrier%s%s\n",FecArg?", not ":"",FecArg?FecArg:"");
 		exit(1);
 	}
-	 for (int i = 0; i < 0xb; i++) {
+	 for (int i : {SIGINT, SIGTERM, SIGHUP, SIGPIPE}) {
         struct sigaction sa;
 
         std::memset(&sa, 0, sizeof(sa));
@@ -205,58 +209,58 @@ int main(int argc, char* argv[])
 
 	FILE *tsfile=NULL;
 	if(strcmp(FileName,"-")==0)
-		tsfile=fopen("/dev/stdin","rb");
+		tsfile=stdin;
 	else	
 		tsfile=fopen(FileName,"rb");
 	if (tsfile==NULL) 
 	{	
-		printf("input file issue\n");
-		exit(0);
+		fprintf(stderr, "input file issue\n");
+		return 1;
+	}
+	struct stat st;
+	if (fstat(fileno(tsfile), &st) || (loop_mode_flag && !S_ISREG(st.st_mode)) ||
+	    (S_ISREG(st.st_mode) && (st.st_size == 0 || st.st_size % 188))) {
+		fprintf(stderr, "Expected complete 188-byte packets and a seekable file for looping\n");
+		return 1;
 	}
 
 	// The modulator runs a serialiser at carrier*phases, so the carrier has
 	// a hard ceiling and UHF is reached on an odd harmonic. On the RP1 that
 	// ceiling is the PIO clock; on the BCM2835 it is the PWM.
 	double PhaseCeiling=RpitxPhaseMaxCarrier(nbphase);
-	double ActualFrequency=SetFrequency;
-	if(PhaseCeiling>0)
-	{
-		// The RP1 clock divider is quantised, so the fundamental cannot be
-		// hit exactly and the error is multiplied by the harmonic. Search
-		// the odd harmonics for the one whose achievable fundamental lands
-		// closest to the frequency actually requested.
-		double best=-1; int besth=0;
-		for(int h=1;h<200;h+=2)
-		{
-			double fund=SetFrequency/(double)h;
-			if(fund>PhaseCeiling) continue;
-			double act=RpitxPhaseAchievable(fund,nbphase);
-			if(act<=0) continue;
-			double err=fabs(act*(double)h-SetFrequency);
-			if(best<0||err<best){best=err;besth=h;ActualFrequency=act*(double)h;}
-		}
-		if(besth>0) Harmonic=besth;
-		fprintf(stderr,"Transmitting on %.6f MHz (asked %.6f MHz, error %.1f kHz)\n",
-			ActualFrequency/1e6,(double)SetFrequency/1e6,
-			(ActualFrequency-(double)SetFrequency)/1e3);
-	}
-	else
-	{
-		while(SetFrequency*(float)(nbphase*2)/(float)Harmonic>1e9)
-		{
-			Harmonic+=2;
-		}
+	if (!PhaseCeiling) PhaseCeiling = 1e9 / (nbphase * 2);
+	if (!manualHarmonic) Harmonic = (int)ceil(SetFrequency / PhaseCeiling) | 1;
+	if (SetFrequency / Harmonic > PhaseCeiling || SetFrequency < Harmonic) {
+		fprintf(stderr, "Harmonic outside the phase backend range\n");
+		return 1;
 	}
 	if(Harmonic>1)
 		fprintf(stderr,"Using harmonic %d : main frequency=%0.f\n",Harmonic,SetFrequency/(float)Harmonic);
 
-	if(DVB_Mode==DVBS)
-	{
-		int FifoSize=204*100*4;
-		int NumberofPhase=4;
-		phasebasesender *dvbsmodul = NewPhaseSender(SetFrequency/Harmonic,SampleRate,NumberofPhase,14,FifoSize);
+	phasebasesender *sender = nullptr;
+	auto start = [&](int fifo) {
+		if (symbols) return true;
+		sender = NewPhaseSender(SetFrequency/Harmonic, SampleRate, nbphase, 14, fifo);
+		if (!sender || !sender->ok()) return false;
 		padgpio pad;
 		pad.setlevel(7);
+		return true;
+	};
+	auto emit = [&](int *phases, int count) {
+		if (symbols) {
+			for (int i = 0; i < count; ++i)
+				if (putchar(phases[i]) == EOF) return false;
+			return true;
+		}
+		sender->SetPhaseSamples(phases, count);
+		return sender->ok();
+	};
+	int MapDVBS[4]={0,3,1,2};
+	// 第 n 次谐波的相位为基频相位的 n 倍，奇数 n 在模 4 下的逆元为自身。
+	if (Harmonic % 4 == 3) std::swap(MapDVBS[1], MapDVBS[2]);
+	if(DVB_Mode==DVBS)
+	{
+		if (!start(204*100*4)) result = 1;
 
 		#define BURST_PACKET 10
 		#define BURST_SIZE 204*BURST_PACKET
@@ -270,21 +274,35 @@ int main(int argc, char* argv[])
 
 		dvbsenco_init() ;
 		viterbi_init(FEC);
-		int MapDVBS[4]={0,3,1,2};//0,-pi/2,pi/2,pi
-		while(running)
+		int padding = 0;
+		while(running && !result)
 		{
 			
 						
 						int nbread=fread(TsBuffer,sizeof(uchar),BURST_PACKET*188,tsfile);
+						if (!nbread && !loop_mode_flag && feof(tsfile) && padding) {
+							const uchar null_packet[188] = {0x47, 0x1f, 0xff, 0x10};
+							memcpy(TsBuffer, null_packet, sizeof(null_packet));
+							nbread = sizeof(null_packet);
+							--padding;
+						} else if (nbread && FEC) {
+							// 交织器最多延迟 11 个包，额外一个空包将卷积编码器余位送出。
+							padding = 12;
+						}
 						
 						if(nbread>0)
 						{
-							if(TsBuffer[0]!=0x47) fprintf(stderr,"SYNC ERROR \n");
-							for(int p=0;p<BURST_PACKET;p++)
+							if (nbread % 188) { result = 1; break; }
+							for(int p=0;p<nbread/188 && running;p++)
 							{	
+								if (TsBuffer[p*188] != 0x47) {
+									fprintf(stderr, "DVB-S sync error\n");
+									result = 1; running = false; break;
+								}
 								pRS204 = dvbsenco (TsBuffer+p*188) ;		
 								
 								int NbIQOutput=viterbi (pRS204,BuffIQ);
+								if (!FEC) memset(BuffIQ, 0, NbIQOutput);
 								
 								int dibit=0;
 								for(int k=0;k<NbIQOutput;k++)
@@ -297,14 +315,15 @@ int main(int argc, char* argv[])
 									
 									
 								}	
-								dvbsmodul->SetPhaseSamples(PhaseBuffer,NbIQOutput*4);
+								if (!emit(PhaseBuffer,dibit)) { result = 1; break; }
 							}	
 						}
 						else 
 						{
-							printf("End of file\n");
-							if(loop_mode_flag)
-							fseek ( tsfile , 0 , SEEK_SET );
+							if (ferror(tsfile)) { result = 1; break; }
+							if(loop_mode_flag) {
+								if (fseek(tsfile, 0, SEEK_SET)) { result = 1; break; }
+							}
 							else
 								running=false;
 						}
@@ -312,13 +331,9 @@ int main(int argc, char* argv[])
 		}	
 				
 
-		dvbsmodul->stop();
-		delete dvbsmodul;
 	}
 	else
 	{
-		int FifoSize=546*30*4;
-		int NumberofPhase=4;
 
 		// Set the encoder up before the transmitter, so a parameter it will
 		// not accept stops us while the carrier is still off.
@@ -336,28 +351,29 @@ int main(int argc, char* argv[])
 		if(Result==0) {fprintf(stderr,"dvbrf: DVB-S2 encoder rejected the rolloff\n");exit(1);}
 
 		Result=_dvbs2arm_control (4,0) ;        // Get Efficiency
-		printf("DVB-S2 QPSK %s short frames, rolloff 0.%02x\n",FecArg,RollOffS2);
-		printf("Net Bitrate should be %f\n",Result*1e-6*SampleRate);
+		fprintf(stderr,"DVB-S2 QPSK %s short frames, rolloff 0.%02x\n",FecArg,RollOffS2);
+		fprintf(stderr,"Net Bitrate should be %f\n",Result*1e-6*SampleRate);
 
-		phasebasesender *dvbs2modul = NewPhaseSender(SetFrequency/Harmonic,SampleRate,NumberofPhase,14,FifoSize);
-		padgpio pad;
-		pad.setlevel(7);
+		if (!start(546*30*4)) result = 1;
 
 		int PhaseBuffer[546*30]; //4 dibit by byte
 		unsigned char *IQTempFrame=NULL;
-		int MapDVBS[4]={0,3,1,2};//0,-pi/2,pi/2,pi
-		while(running)
+		while(running && !result)
 		{
 			
 						
 						int nbread=fread(TsBuffer,sizeof(uchar),188,tsfile);
-						if(nbread==188)
+						const bool last = !nbread && feof(tsfile) && !loop_mode_flag && !ferror(tsfile);
+						if(nbread==188 || last)
 						{
 							// The encoder drops byte 0 and assumes it was the
 							// sync byte, so a misaligned file is silently
 							// mangled rather than rejected.
-							if(TsBuffer[0]!=0x47) fprintf(stderr,"SYNC ERROR \n");
-							IQTempFrame =_dvbs2arm_process_packet (TsBuffer);
+							if (!last && TsBuffer[0] != 0x47) {
+								fprintf(stderr, "DVB-S2 sync error\n");
+								result = 1; break;
+							}
+							IQTempFrame = last ? dvbs2_finish() : _dvbs2arm_process_packet(TsBuffer);
 							
 							if(IQTempFrame!=NULL)
 							{
@@ -372,26 +388,26 @@ int main(int argc, char* argv[])
 										}
 								}
 								//printf("Symbol=%d\n",symbol);
-								dvbs2modul->SetPhaseSamples(PhaseBuffer,symbol);
+								if (!emit(PhaseBuffer,symbol)) { result = 1; break; }
 							}
-							else
-							{
-								//printf("more\n");
-							}	
+							if (last) break;
 						}
 						else
 						{
-							printf("End of file\n");
-							if(loop_mode_flag)
-							fseek ( tsfile , 0 , SEEK_SET );
+							if (nbread || ferror(tsfile)) { result = 1; break; }
+							if(loop_mode_flag) {
+								if (fseek(tsfile, 0, SEEK_SET)) { result = 1; break; }
+							}
 							else
 								running=false;
 						}
 
 		}
-		dvbs2modul->stop();
-		delete dvbs2modul;				
 	}
+	if (sender) result |= finish_sender(sender);
+	if (symbols && fflush(stdout)) result = 1;
+	if (tsfile != stdin) fclose(tsfile);
+	return result;
 	
 }	
 

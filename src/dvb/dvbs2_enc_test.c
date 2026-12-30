@@ -206,7 +206,7 @@ static int decode_plheader(const uint32_t *out, int *pls_out)
 		0x55555555, 0x33333333, 0x0f0f0f0f,
 		0x00ff00ff, 0x0000ffff, 0xffffffff
 	};
-	static const uint32_t scramble[2] = { 0xb25e400a, 0x6f7e11c6 };
+	static const uint32_t scramble[2] = { 0x719d83c9, 0x53422dfa };
 	uchar bit[PLHEADER_SYM];
 	uint32_t sof = 0, code = 0, check = 0;
 	int i, msg = 0;
@@ -245,7 +245,9 @@ static int decode_plheader(const uint32_t *out, int *pls_out)
 	if (check != code)
 		return 0;
 
-	*pls_out = msg << 1;                    /* b0 = 0 */
+	*pls_out = 0;
+	for (i = 0; i < 6; i++)
+		*pls_out |= ((msg >> i) & 1) << (6 - i);
 	return 1;
 }
 

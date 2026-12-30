@@ -15,11 +15,20 @@
 set -e
 cd "$(dirname "$0")"
 CROSS=${CROSS:-arm-linux-gnueabihf-gcc}
-TMP=$(mktemp -d)
+mkdir -p ../../.phase2
+export TMPDIR="$(cd ../../.phase2 && pwd)"
+TMP=$(mktemp -d "$TMPDIR/dvb.XXXXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
-printf '\t.arm\n\t.syntax divided\n' | cat - dvbs2arm_1v30.s > "$TMP/oracle.s"
-$CROSS -marm -O2 -static -DORACLE -o "$TMP/oracle" dvbs2_oracle_test.c "$TMP/oracle.s"
+$CROSS -marm -O2 -static -o "$TMP/s-arm" dvbs_oracle_test.c reference.S
+${CC:-cc} -O2 -Wall -o "$TMP/s-c" dvbs_oracle_test.c dvbs_enc.c
+"$TMP/s-arm" > "$TMP/s-arm.bin"
+"$TMP/s-c" > "$TMP/s-c.bin"
+test "$(wc -c < "$TMP/s-c.bin")" -eq 408000
+cmp "$TMP/s-arm.bin" "$TMP/s-c.bin"
+echo "DVB-S: 2000 packets identical"
+
+$CROSS -marm -O2 -static -DORACLE -DDVBS2 -o "$TMP/oracle" dvbs2_oracle_test.c reference.S
 ${CC:-cc} -O2 -Wall -o "$TMP/cenc" dvbs2_oracle_test.c dvbs2_enc.c
 
 rc=0

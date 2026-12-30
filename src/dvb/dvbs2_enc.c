@@ -187,16 +187,14 @@ static void ldpc_encode(uchar *bchframe)
  * the pair inverted if the low bit is set - and the 64 bits are then XORed
  * with a fixed scrambling sequence.
  *
- * The basis and the scrambling sequence were recovered from the two headers
- * the assembly carried, and reproduce both exactly; DVBS2_PORT_NOTES.md sets
- * out which parts of that are confirmed and which are extrapolated. */
+ * ETSI EN 302 307-1, 5.5.2.4. */
 static void build_plheader(int modcod, uint32_t *out)
 {
 	static const uint32_t rm[6] = {
 		0x55555555, 0x33333333, 0x0f0f0f0f,
 		0x00ff00ff, 0x0000ffff, 0xffffffff
 	};
-	static const uint32_t scramble[2] = { 0xb25e400a, 0x6f7e11c6 };
+	static const uint32_t scramble[2] = { 0x719d83c9, 0x53422dfa };
 	const uint32_t sof = 0x018d2e82;        /* 26 bits, MSB first */
 	int pls = (modcod << 2) | 2;            /* short FECFRAME, no pilots */
 	uint32_t code = 0;
@@ -204,7 +202,7 @@ static void build_plheader(int modcod, uint32_t *out)
 	int i, p, k;
 
 	for (i = 0; i < 6; i++)
-		if ((pls >> 1) & (1 << i))
+		if (pls & (1 << (6 - i)))
 			code ^= rm[i];
 
 	for (i = 0; i < 26; i++)
@@ -406,6 +404,18 @@ uchar *_dvbs2arm_process_packet(uchar *packet188)
 			out = emit_frame(UP_BYTES - n);
 	}
 	return (uchar *)out;
+}
+
+uchar *dvbs2_finish(void)
+{
+	uchar null_packet[UP_BYTES] = { 0x47, 0x1f, 0xff, 0x10 };
+	uchar *out;
+	if (!df_fill) return NULL;
+	do {
+		out = _dvbs2arm_process_packet(null_packet);
+	} while (!out);
+	df_fill = 0;
+	return out;
 }
 
 void _reverse_byte_order(void)

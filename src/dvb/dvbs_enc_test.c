@@ -97,7 +97,8 @@ int main(void)
 			uchar v = stream[k];
 			if (d == 0) deint[k] = v;
 			else { int q = pos[br]; deint[k] = fifo[br][q]; fifo[br][q] = v;
-			       if (++q >= d) q = 0; pos[br] = q; }
+			       if (++q >= d) q = 0;
+			       pos[br] = q; }
 			if (++br >= I) br = 0;
 		}
 
