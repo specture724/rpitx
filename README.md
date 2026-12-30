@@ -84,7 +84,8 @@ and [RTL-SDR measurements](CHAMBER.md).
 
 | Backend | Used for | Carrier range | Timing |
 |---|---|---|---|
-| RP1 PIO + DMA | FM/AM/IQ sample streams | below 1 MHz | half-periods with accumulated timing correction |
+| RP1 PIO + DMA | FM | below 1 MHz | half-periods with accumulated timing correction |
+| RP1 PIO + DMA | AM/IQ | below 1 MHz | 25 Mbit/s serial output, 32-bit phase accumulator |
 | RP1 PIO + DMA | FM/AM/IQ sample streams | 1 to 20 MHz inclusive | 100 Mbit/s serial output, 32-bit phase accumulator |
 | `pll_video` + CPU | higher carriers and OOK/FSK bursts | up to 1.6 GHz requested | absolute deadlines |
 | PIO bit-serial + NCO | DVB-S and DVB-S2 | fundamental up to 25 MHz | 32-bit phase accumulator |
@@ -117,8 +118,8 @@ that stays inside the RP1 GPCLK pad's 100 MHz limit, so keep the SDR
 tuned to the requested carrier and receive that odd harmonic. The
 tool prints the fundamental when it makes this substitution.
 
-PIO uses a binary envelope below 1 MHz and pulse density modulation
-per 32 serial bits from 1 through 20 MHz. Above 20 MHz, the PLL stays
+PIO applies pulse density modulation per 32 serial bits through 20 MHz.
+Above 20 MHz, the PLL stays
 locked while centered PWM controls the envelope. AM rounds eight times
 the absolute input, polar IQ truncates eight times the magnitude, and
 frequency/amplitude mode rounds Q. Level 0 mutes the output and levels

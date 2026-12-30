@@ -62,6 +62,10 @@ python3 -B linear.py pwm43 pwmlevel pwm83 pwm99 pwmiq
 python3 -B measure_rf.py pwmam pwmusb
 ```
 
+## PIO 幅度
+
+PIO 与 PLL 采用相同的幅度分级。内部状态机在 77.5 kHz 下分别发送 12,001 个 AM 和频率幅度样本，耗时 0.2511 秒和 0.2511 秒。使用 GPIO4 输出 17 MHz 基频，在 51 MHz 接收三次谐波，按下述阶梯测试得到九个单调幅度。包括静音噪声在内，RFA 和复数 IQ 的最大偏差分别占满量程的 1.721% 和 1.773%。
+
 ## 高频 PLL 幅度
 
 Pi 4 的 `amdmasync.cpp`、`iqdmasync.cpp` 和 Pi 5 的 `rp1plan.h`、`pllburst.cpp` 使用相同的幅度分级。AM 对绝对值乘以八再四舍五入，普通 IQ 对模长乘以八再向下取整，频率与幅度模式对 Q 四舍五入。幅度限制为 0 到 8，零档关闭输出。Pi 5 在 GPIO6 上保持 PLL 锁定，以居中脉宽控制导通时间，低采样率下将每个样本细分成多个开关周期。
